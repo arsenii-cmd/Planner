@@ -57,6 +57,7 @@ class _EditScreenState extends State<EditScreen> {
   int _repeatCount = 2;
 
   List<Item> _series = const [];
+  List<Item> _overlaps = const [];
 
   @override
   void initState() {
@@ -64,7 +65,9 @@ class _EditScreenState extends State<EditScreen> {
     final sid = widget.item.series;
     if (!widget.isNew && sid != null) {
       LocalDb.instance.seriesItems(sid).then((l) {
-        if (mounted) setState(() => _series = l);
+        if (!mounted) return;
+        setState(() => _series = l);
+        _loadOverlaps();
       });
     }
   }
@@ -150,6 +153,16 @@ class _EditScreenState extends State<EditScreen> {
     if (r == null) return;
     final (title, body) = _normalisedText();
     final origDate = item.date ?? r.date;
+    final (oT, oB, oD, oS, oE, oR, oSe) =
+        (item.title, item.body, item.date, item.startTime, item.endTime, item.remind, item.series);
+    void snap() => item
+      ..title = oT
+      ..body = oB
+      ..date = oD
+      ..startTime = oS
+      ..endTime = oE
+      ..remind = oR
+      ..series = oSe;
     item
       ..title = title
       ..body = body
@@ -165,14 +178,85 @@ class _EditScreenState extends State<EditScreen> {
       unit: r.onlyThis ? null : r.unit,
       count: r.count,
     );
-    final removed = r.onlyThis ? 0 : await LocalDb.instance.saveDeduped(out);
-    if (r.onlyThis) await LocalDb.instance.saveAll(out);
-    _announce(messenger, removed);
+    final dupes = r.onlyThis ? <Item>[] : await LocalDb.instance.findDuplicates(out);
+    final toRemove = dupes.isEmpty ? <Item>[] : await _confirmDupes(dupes);
+    if (toRemove == null) {
+      snap();
+      return;
+    }
+    await LocalDb.instance.saveAll([...out, for (final d in toRemove) d..deleted = true]);
+    _announce(messenger, toRemove.length);
     nav.pop();
   }
 
   void _announce(ScaffoldMessengerState m, int removed) {
-    if (removed > 0) m.showSnackBar(SnackBar(content: Text('Убрано повторов: $removed')));
+    if (removed > 0) m.showSnackBar(SnackBar(content: Text('Убрано наложений: $removed')));
+  }
+
+  static String _dupeLine(Item d) =>
+      '${DateFormat('E, d MMM', 'ru_RU').format(parseDateKey(d.date!))} · ${d.startTime ?? 'весь день'}';
+
+  Widget _dupeBody(List<Item> dupes) {
+    final sorted = [...dupes]..sort((a, b) => '${a.date}${a.startTime}'.compareTo('${b.date}${b.startTime}'));
+    return SizedBox(
+      width: double.maxFinite,
+      child: SingleChildScrollView(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+          const Text('В эти дни уже есть события с таким же названием:'),
+          const SizedBox(height: 8),
+          for (final d in sorted.take(8)) Text(_dupeLine(d), style: const TextStyle(fontWeight: FontWeight.w700)),
+          if (sorted.length > 8) Text('и ещё ${sorted.length - 8}', style: const TextStyle(color: P.subtext1)),
+        ]),
+      ),
+    );
+  }
+
+  /// Asks what to do with [dupes] before saving: the ones to delete, or null to abort.
+  Future<List<Item>?> _confirmDupes(List<Item> dupes) async {
+    final r = await showDialog<int>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Наложения: ${dupes.length}'),
+        content: _dupeBody(dupes),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, 0), child: const Text('Отмена')),
+          TextButton(onPressed: () => Navigator.pop(context, 1), child: const Text('Оставить')),
+          FilledButton(onPressed: () => Navigator.pop(context, 2), child: const Text('Удалить наложения')),
+        ],
+      ),
+    );
+    return switch (r) {
+      1 => <Item>[],
+      2 => dupes,
+      _ => null,
+    };
+  }
+
+  Future<void> _loadOverlaps() async {
+    final today = dateKey(DateTime.now());
+    final tail = _series.where((o) => o.date != null && o.date!.compareTo(today) >= 0).toList();
+    final d = tail.isEmpty ? <Item>[] : await LocalDb.instance.findDuplicates(tail);
+    if (mounted) setState(() => _overlaps = d);
+  }
+
+  Future<void> _showOverlaps() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final remove = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Наложения: ${_overlaps.length}'),
+        content: _dupeBody(_overlaps),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Закрыть')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Удалить наложения')),
+        ],
+      ),
+    );
+    if (remove != true) return;
+    final n = _overlaps.length;
+    await LocalDb.instance.saveAll([for (final d in _overlaps) d..deleted = true]);
+    _announce(messenger, n);
+    await _loadOverlaps();
   }
 
   String? get _seriesSummary {
@@ -209,11 +293,18 @@ class _EditScreenState extends State<EditScreen> {
     if (widget.isNew && _repeat != null && _repeatCount > 1 && it.date != null) {
       // N occurrences in one series, the chosen day included.
       it.series = const Uuid().v4();
-      final removed = await LocalDb.instance.saveDeduped([
+      final all = [
         for (var i = 0; i < _repeatCount; i++)
           i == 0 ? it : it.copyWith(id: const Uuid().v4(), date: shiftDate(it.date!, _repeat!, i)),
-      ]);
-      _announce(messenger, removed);
+      ];
+      final dupes = await LocalDb.instance.findDuplicates(all);
+      final toRemove = dupes.isEmpty ? <Item>[] : await _confirmDupes(dupes);
+      if (toRemove == null) {
+        it.series = null;
+        return;
+      }
+      await LocalDb.instance.saveAll([...all, for (final d in toRemove) d..deleted = true]);
+      _announce(messenger, toRemove.length);
     } else if (!widget.isNew && it.series != null) {
       final scope = await _askScope('Изменить');
       if (scope == null) return;
@@ -222,7 +313,7 @@ class _EditScreenState extends State<EditScreen> {
       } else {
         // Same text/time/reminder everywhere; each occurrence keeps its own date and done flag.
         final others = (await LocalDb.instance.seriesItems(it.series!)).where((o) => o.id != it.id);
-          final removed = await LocalDb.instance.saveDeduped([
+        final all = [
           it,
           for (final o in others)
             o
@@ -231,8 +322,12 @@ class _EditScreenState extends State<EditScreen> {
               ..startTime = it.startTime
               ..endTime = it.endTime
               ..remind = it.remind,
-        ]);
-        _announce(messenger, removed);
+        ];
+        final dupes = await LocalDb.instance.findDuplicates(all);
+        final toRemove = dupes.isEmpty ? <Item>[] : await _confirmDupes(dupes);
+        if (toRemove == null) return;
+        await LocalDb.instance.saveAll([...all, for (final d in toRemove) d..deleted = true]);
+        _announce(messenger, toRemove.length);
       }
     } else {
       await LocalDb.instance.save(it);
@@ -353,6 +448,21 @@ class _EditScreenState extends State<EditScreen> {
                     ),
                   ],
                 ]),
+              ],
+              if (_overlaps.isNotEmpty) ...[
+                const Divider(height: 20),
+                Pressable(
+                  onTap: _showOverlaps,
+                  child: Row(children: [
+                    const Icon(Icons.warning_amber_rounded, color: P.sand, size: 22),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Text('Наложения с другими событиями: ${_overlaps.length}',
+                          style: const TextStyle(fontSize: 15, color: P.sand, fontWeight: FontWeight.w700)),
+                    ),
+                    const Icon(Icons.chevron_right_rounded, color: P.subtext1),
+                  ]),
+                ),
               ],
               if (widget.item.series != null && !widget.isNew) ...[
                 const Divider(height: 20),

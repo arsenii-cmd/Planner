@@ -100,14 +100,11 @@ class LocalDb extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Saves [items] and, if they form a repeating series, soft-deletes same-title duplicates
-  /// from other series on the same days in the same transaction. Returns how many were removed.
-  Future<int> saveDeduped(List<Item> items) async {
+  /// Events that would overlap the series formed by [items] (same day and title, other series).
+  Future<List<Item>> findDuplicates(List<Item> items) async {
     final dates = [for (final o in items) if (!o.deleted && o.series != null && o.date != null) o.date!]..sort();
-    var dupes = <Item>[];
-    if (dates.isNotEmpty) dupes = duplicatesOf(items, await range(dates.first, dates.last));
-    await saveAll([...items, for (final d in dupes) d..deleted = true]);
-    return dupes.length;
+    if (dates.isEmpty) return [];
+    return duplicatesOf(items, await range(dates.first, dates.last));
   }
 
   Future<Item?> get(String id) async {
