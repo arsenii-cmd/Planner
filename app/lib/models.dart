@@ -174,12 +174,15 @@ class Item {
   factory Item.fromRow(Map<String, Object?> r) => Item.fromJson(r.cast<String, dynamic>());
 }
 
-enum RepeatUnit { week, month }
+enum RepeatUnit { day, week, month }
 
-/// [date] shifted by [steps] weeks or months; months clamp to the month's last day
+/// [date] shifted by [steps] days, weeks or months; months clamp to the month's last day
 /// (31 Jan + 1 month = 28/29 Feb). Same rule as plannerd.
 String shiftDate(String date, RepeatUnit unit, int steps) {
   final d = parseDateKey(date);
+  if (unit == RepeatUnit.day) {
+    return dateKey(DateTime(d.year, d.month, d.day + steps));
+  }
   if (unit == RepeatUnit.week) {
     return dateKey(DateTime(d.year, d.month, d.day + 7 * steps));
   }

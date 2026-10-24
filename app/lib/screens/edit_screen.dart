@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 
 import '../db.dart';
 import '../models.dart';
+import '../move.dart';
 import '../reminders.dart';
 import '../theme.dart';
 
@@ -18,6 +19,20 @@ String plural(int n, String one, String few, String many) {
   if (m10 == 1 && m100 != 11) return one;
   if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
   return many;
+}
+
+Future<String?> pickTimeStr(BuildContext context, String? current) async {
+  final parts = (current ?? '09:00').split(':');
+  final t = await showTimePicker(
+    context: context,
+    initialTime: TimeOfDay(hour: int.parse(parts[0]), minute: int.parse(parts[1])),
+    builder: (context, child) => MediaQuery(
+      data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
+      child: child!,
+    ),
+  );
+  if (t == null) return current;
+  return '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
 }
 
 enum _Scope { one, all }
@@ -41,7 +56,18 @@ class _EditScreenState extends State<EditScreen> {
   RepeatUnit? _repeat;
   int _repeatCount = 2;
 
-  static const _maxRepeat = {RepeatUnit.week: 52, RepeatUnit.month: 24};
+  List<Item> _series = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    final sid = widget.item.series;
+    if (!widget.isNew && sid != null) {
+      LocalDb.instance.seriesItems(sid).then((l) {
+        if (mounted) setState(() => _series = l);
+      });
+    }
+  }
 
   ItemKind get _kind => widget.item.kind;
 
@@ -69,19 +95,7 @@ class _EditScreenState extends State<EditScreen> {
     if (d != null) setState(() => _date = dateKey(d));
   }
 
-  Future<String?> _pickTime(String? current) async {
-    final parts = (current ?? '09:00').split(':');
-    final t = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay(hour: int.parse(parts[0]), minute: int.parse(parts[1])),
-      builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
-        child: child!,
-      ),
-    );
-    if (t == null) return current;
-    return '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
-  }
+  Future<String?> _pickTime(String? current) => pickTimeStr(context, current);
 
   Future<_Scope?> _askScope(String action) {
     return showDialog<_Scope>(
@@ -98,19 +112,83 @@ class _EditScreenState extends State<EditScreen> {
     );
   }
 
-  Future<void> _save() async {
+  /// Title/body as saved: text typed only into the description gives its first line to the title.
+  (String, String) _normalisedText() {
     var title = _title.text.trim();
     var body = _body.text.trim();
-    if (title.isEmpty && body.isEmpty) {
-      Navigator.pop(context);
-      return;
-    }
     if (title.isEmpty) {
-      // Typed only into the description: its first line becomes the title.
       final lines = body.split('\n');
       title = lines.first.trim();
       body = lines.skip(1).join('\n').trim();
     }
+    return (title, body);
+  }
+
+  Future<void> _openMove() async {
+    final item = widget.item;
+    final series = item.series == null ? <Item>[] : await LocalDb.instance.seriesItems(item.series!);
+    if (!mounted) return;
+    final unit = item.series == null ? null : inferUnit(series, item);
+    final n = item.series == null ? 2 : occurrencesFrom(series, item);
+    final r = await showModalBottomSheet<_MoveResult>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: P.mantle,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (_) => _MoveSheet(
+        isEvent: _kind == ItemKind.event,
+        inSeries: item.series != null,
+        date: _date ?? item.date ?? dateKey(DateTime.now()),
+        start: _start,
+        end: _end,
+        unit: n < 2 ? null : unit,
+        count: n < 2 ? 2 : n.clamp(2, kMaxRepeat[unit ?? RepeatUnit.week]!),
+      ),
+    );
+    if (r == null) return;
+    final (title, body) = _normalisedText();
+    final origDate = item.date ?? r.date;
+    item
+      ..title = title
+      ..body = body
+      ..remind = _kind == ItemKind.event && r.start != null ? _remind : null;
+    final out = moveItems(
+      item: item,
+      origDate: origDate,
+      series: series,
+      newDate: r.date,
+      start: _kind == ItemKind.event ? r.start : null,
+      end: _kind == ItemKind.event ? r.end : null,
+      onlyThis: r.onlyThis,
+      unit: r.onlyThis ? null : r.unit,
+      count: r.count,
+    );
+    await LocalDb.instance.saveAll(out);
+    if (mounted) Navigator.pop(context);
+  }
+
+  String? get _seriesSummary {
+    final item = widget.item;
+    if (item.series == null || item.date == null || _series.isEmpty) return null;
+    final unit = inferUnit(_series, item);
+    final tail = _series.where((o) => o.date != null && o.date!.compareTo(item.date!) >= 0).toList();
+    final every = switch (unit) {
+      RepeatUnit.day => 'Каждый день',
+      RepeatUnit.week => 'Каждую неделю',
+      RepeatUnit.month => 'Каждый месяц',
+      null => 'Повторяющееся событие',
+    };
+    if (tail.length < 2) return '$every · последнее';
+    final last = DateFormat('d MMM', 'ru_RU').format(parseDateKey(tail.last.date!));
+    return '$every · ещё ${tail.length - 1}, по $last';
+  }
+
+  Future<void> _save() async {
+    if (_title.text.trim().isEmpty && _body.text.trim().isEmpty) {
+      Navigator.pop(context);
+      return;
+    }
+    final (title, body) = _normalisedText();
     final it = widget.item
       ..title = title
       ..body = body
@@ -182,79 +260,6 @@ class _EditScreenState extends State<EditScreen> {
     if (ok != true) return;
     await LocalDb.instance.remove(widget.item);
     if (mounted) Navigator.pop(context);
-  }
-
-  Widget _repeatSection() {
-    final unit = _repeat;
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const _Label(icon: Icons.repeat_rounded, text: 'Повтор'),
-      const SizedBox(height: 8),
-      SizedBox(
-        width: double.infinity,
-        child: SegmentedButton<RepeatUnit?>(
-          showSelectedIcon: false,
-          style: SegmentedButton.styleFrom(
-            backgroundColor: P.surface0,
-            selectedBackgroundColor: P.accent,
-            selectedForegroundColor: P.base,
-            foregroundColor: P.text,
-            side: const BorderSide(color: P.surface1),
-            textStyle: const TextStyle(fontFamily: kFont, fontWeight: FontWeight.w700),
-          ),
-          segments: const [
-            ButtonSegment(value: null, label: Text('Нет')),
-            ButtonSegment(value: RepeatUnit.week, label: Text('Неделя')),
-            ButtonSegment(value: RepeatUnit.month, label: Text('Месяц')),
-          ],
-          selected: {unit},
-          onSelectionChanged: (v) => setState(() {
-            _repeat = v.first;
-            if (_repeat != null) _repeatCount = _repeatCount.clamp(2, _maxRepeat[_repeat]!);
-          }),
-        ),
-      ),
-      AnimatedSize(
-        duration: const Duration(milliseconds: 250),
-        curve: Curves.easeOutCubic,
-        child: unit == null || _date == null
-            ? const SizedBox(width: double.infinity)
-            : Padding(
-                padding: const EdgeInsets.only(top: 10),
-                child: Row(children: [
-                  _StepButton(
-                    icon: Icons.remove_rounded,
-                    onTap: _repeatCount > 2 ? () => setState(() => _repeatCount--) : null,
-                  ),
-                  SizedBox(
-                    width: 110,
-                    child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 180),
-                      transitionBuilder: (c, a) => ScaleTransition(scale: a, child: c),
-                      child: Text(
-                        unit == RepeatUnit.week
-                            ? '$_repeatCount ${plural(_repeatCount, 'неделя', 'недели', 'недель')}'
-                            : '$_repeatCount ${plural(_repeatCount, 'месяц', 'месяца', 'месяцев')}',
-                        key: ValueKey('$unit$_repeatCount'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                  ),
-                  _StepButton(
-                    icon: Icons.add_rounded,
-                    onTap: _repeatCount < _maxRepeat[unit]! ? () => setState(() => _repeatCount++) : null,
-                  ),
-                  Expanded(
-                    child: Text(
-                      'по ${DateFormat('d MMM', 'ru_RU').format(parseDateKey(shiftDate(_date!, unit, _repeatCount - 1)))}',
-                      textAlign: TextAlign.end,
-                      style: const TextStyle(color: P.subtext1),
-                    ),
-                  ),
-                ]),
-              ),
-      ),
-    ]);
   }
 
   @override
@@ -340,7 +345,31 @@ class _EditScreenState extends State<EditScreen> {
               ],
               if (widget.item.series != null && !widget.isNew) ...[
                 const Divider(height: 20),
-                const _Label(icon: Icons.repeat_rounded, text: 'Повторяющееся событие'),
+                Pressable(
+                  onTap: _openMove,
+                  child: Row(children: [
+                    const Icon(Icons.repeat_rounded, color: P.subtext0, size: 22),
+                    const SizedBox(width: 14),
+                    Expanded(child: Text(_seriesSummary ?? 'Повторяющееся событие', style: const TextStyle(fontSize: 15))),
+                    const Icon(Icons.chevron_right_rounded, color: P.subtext1),
+                  ]),
+                ),
+              ],
+              if (!widget.isNew) ...[
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _openMove,
+                    icon: const Icon(Icons.event_repeat_rounded, size: 20),
+                    label: const Text('Перенести', style: TextStyle(fontFamily: kFont, fontWeight: FontWeight.w700)),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: P.accent,
+                      side: const BorderSide(color: P.surface1),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                    ),
+                  ),
+                ),
               ],
             ]),
           ),
@@ -380,7 +409,17 @@ class _EditScreenState extends State<EditScreen> {
             index: 2,
             child: Padding(
               padding: const EdgeInsets.only(top: 12),
-              child: _Section(children: [_repeatSection()]),
+              child: _Section(children: [
+                _RepeatPicker(
+                  unit: _repeat,
+                  count: _repeatCount,
+                  date: _date,
+                  onChanged: (u, c) => setState(() {
+                    _repeat = u;
+                    _repeatCount = c;
+                  }),
+                ),
+              ]),
             ),
           ),
         const SizedBox(height: 12),
@@ -496,4 +535,248 @@ class _StepButton extends StatelessWidget {
           ),
         ),
       );
+}
+
+
+class _RepeatPicker extends StatelessWidget {
+  const _RepeatPicker({required this.unit, required this.count, required this.date, required this.onChanged});
+  final RepeatUnit? unit;
+  final int count;
+  final String? date;
+  final void Function(RepeatUnit? unit, int count) onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final unit = this.unit;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const _Label(icon: Icons.repeat_rounded, text: 'Повтор'),
+      const SizedBox(height: 8),
+      SizedBox(
+        width: double.infinity,
+        child: SegmentedButton<RepeatUnit?>(
+          showSelectedIcon: false,
+          style: _segStyle,
+          segments: const [
+            ButtonSegment(value: null, label: Text('Нет')),
+            ButtonSegment(value: RepeatUnit.day, label: Text('День')),
+            ButtonSegment(value: RepeatUnit.week, label: Text('Неделя')),
+            ButtonSegment(value: RepeatUnit.month, label: Text('Месяц')),
+          ],
+          selected: {unit},
+          onSelectionChanged: (v) {
+            final u = v.first;
+            onChanged(u, u == null ? count : count.clamp(2, kMaxRepeat[u]!));
+          },
+        ),
+      ),
+      AnimatedSize(
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOutCubic,
+        child: unit == null || date == null
+            ? const SizedBox(width: double.infinity)
+            : Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Row(children: [
+                  _StepButton(
+                    icon: Icons.remove_rounded,
+                    onTap: count > 2 ? () => onChanged(unit, count - 1) : null,
+                  ),
+                  SizedBox(
+                    width: 110,
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 180),
+                      transitionBuilder: (c, a) => ScaleTransition(scale: a, child: c),
+                      child: Text(
+                        switch (unit) {
+                          RepeatUnit.day => '$count ${plural(count, 'день', 'дня', 'дней')}',
+                          RepeatUnit.week => '$count ${plural(count, 'неделя', 'недели', 'недель')}',
+                          RepeatUnit.month => '$count ${plural(count, 'месяц', 'месяца', 'месяцев')}',
+                        },
+                        key: ValueKey('$unit$count'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ),
+                  _StepButton(
+                    icon: Icons.add_rounded,
+                    onTap: count < kMaxRepeat[unit]! ? () => onChanged(unit, count + 1) : null,
+                  ),
+                  Expanded(
+                    child: Text(
+                      'по ${DateFormat('d MMM', 'ru_RU').format(parseDateKey(shiftDate(date!, unit, count - 1)))}',
+                      textAlign: TextAlign.end,
+                      style: const TextStyle(color: P.subtext1),
+                    ),
+                  ),
+                ]),
+              ),
+      ),
+    ]);
+  }
+}
+
+final _segStyle = SegmentedButton.styleFrom(
+  backgroundColor: P.surface0,
+  selectedBackgroundColor: P.accent,
+  selectedForegroundColor: P.base,
+  foregroundColor: P.text,
+  side: const BorderSide(color: P.surface1),
+  textStyle: const TextStyle(fontFamily: kFont, fontWeight: FontWeight.w700),
+);
+
+class _MoveResult {
+  const _MoveResult(this.date, this.start, this.end, this.onlyThis, this.unit, this.count);
+  final String date;
+  final String? start, end;
+  final bool onlyThis;
+  final RepeatUnit? unit;
+  final int count;
+}
+
+class _MoveSheet extends StatefulWidget {
+  const _MoveSheet({
+    required this.isEvent,
+    required this.inSeries,
+    required this.date,
+    required this.start,
+    required this.end,
+    required this.unit,
+    required this.count,
+  });
+  final bool isEvent, inSeries;
+  final String date;
+  final String? start, end;
+  final RepeatUnit? unit;
+  final int count;
+
+  @override
+  State<_MoveSheet> createState() => _MoveSheetState();
+}
+
+class _MoveSheetState extends State<_MoveSheet> {
+  late String _date = widget.date;
+  late String? _start = widget.start;
+  late String? _end = widget.end;
+  late RepeatUnit? _unit = widget.unit;
+  late int _count = widget.count;
+  bool _onlyThis = false;
+
+  Future<void> _pickDate() async {
+    final d = await showDatePicker(
+      context: context,
+      initialDate: parseDateKey(_date),
+      firstDate: DateTime(2000),
+      lastDate: DateTime(2100),
+    );
+    if (d != null) setState(() => _date = dateKey(d));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final bottom = mq.viewInsets.bottom > 0 ? mq.viewInsets.bottom : mq.viewPadding.bottom;
+    return SingleChildScrollView(
+      padding: EdgeInsets.fromLTRB(16, 10, 16, 16 + bottom),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+        Center(
+          child: Container(
+            width: 40,
+            height: 4,
+            decoration: BoxDecoration(color: P.surface1, borderRadius: BorderRadius.circular(2)),
+          ),
+        ),
+        const SizedBox(height: 14),
+        const Text('Перенести', style: TextStyle(fontFamily: kFont, fontSize: 20, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 14),
+        _Section(children: [
+          _Tap(
+            icon: Icons.calendar_today_rounded,
+            text: DateFormat('EEEE, d MMMM y', 'ru_RU').format(parseDateKey(_date)),
+            onTap: _pickDate,
+          ),
+          if (widget.isEvent) ...[
+            const Divider(height: 20),
+            Row(children: [
+              const Icon(Icons.schedule_rounded, color: P.subtext0, size: 22),
+              const SizedBox(width: 14),
+              _Chip(
+                text: _start ?? 'Весь день',
+                active: _start != null,
+                onTap: () async {
+                  final t = await pickTimeStr(context, _start);
+                  setState(() => _start = t);
+                },
+              ),
+              if (_start != null) ...[
+                const Padding(padding: EdgeInsets.symmetric(horizontal: 8), child: Text('→', style: TextStyle(color: P.subtext1))),
+                _Chip(
+                  text: _end ?? 'конец',
+                  active: _end != null,
+                  onTap: () async {
+                    final t = await pickTimeStr(context, _end ?? _start);
+                    setState(() => _end = t);
+                  },
+                ),
+                const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.close_rounded, color: P.subtext1),
+                  tooltip: 'Весь день',
+                  onPressed: () => setState(() {
+                    _start = null;
+                    _end = null;
+                  }),
+                ),
+              ],
+            ]),
+          ],
+        ]),
+        if (widget.inSeries) ...[
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<bool>(
+              showSelectedIcon: false,
+              style: _segStyle,
+              segments: const [
+                ButtonSegment(value: true, label: Text('Только это')),
+                ButtonSegment(value: false, label: Text('Это и следующие')),
+              ],
+              selected: {_onlyThis},
+              onSelectionChanged: (v) => setState(() => _onlyThis = v.first),
+            ),
+          ),
+        ],
+        if (widget.isEvent)
+          AnimatedSize(
+            duration: const Duration(milliseconds: 280),
+            curve: Curves.easeOutCubic,
+            child: _onlyThis
+                ? const SizedBox(width: double.infinity)
+                : Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: _Section(children: [
+                      _RepeatPicker(
+                        unit: _unit,
+                        count: _count,
+                        date: _date,
+                        onChanged: (u, c) => setState(() {
+                          _unit = u;
+                          _count = c;
+                        }),
+                      ),
+                    ]),
+                  ),
+          ),
+        const SizedBox(height: 16),
+        SizedBox(
+          width: double.infinity,
+          child: FilledButton(
+            onPressed: () => Navigator.pop(context, _MoveResult(_date, _start, _end, _onlyThis, _unit, _count)),
+            child: const Text('Перенести', style: TextStyle(fontFamily: kFont, fontWeight: FontWeight.w700)),
+          ),
+        ),
+      ]),
+    );
+  }
 }
