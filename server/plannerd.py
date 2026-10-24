@@ -352,6 +352,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "plannerd/%d" % VERSION
     store = None
     config = None
+    cloud = None  # the running CloudSync, if enabled
     trust_loopback = True  # off in server mode: the reverse proxy connects from loopback
     # Server mode: accept only end-to-end encrypted items (with a "blob"). Anything that would
     # store content in the clear on the server - quick add, a plain item - is refused.
@@ -389,6 +390,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"name": self.config["name"], "version": VERSION})
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
+        if method == "POST" and parts == ["api", "cloud", "sync"]:
+            # Panel button: plain loopback HTTP only (not the TLS port, not the server mode).
+            if (self.client_address[0] not in ("127.0.0.1", "::1") or not self.trust_loopback
+                    or isinstance(self.connection, ssl.SSLSocket)):
+                return self._send(403, {"ok": False, "error": "local only"})
+            if self.cloud is None:
+                return self._send(409, {"ok": False, "error": "cloud off"})
+            result = self.cloud.sync_now()
+            return self._send(200 if result["ok"] else 502, result)
         try:
             if method == "GET" and parts == ["api", "items"]:
                 qs = parse_qs(url.query)
@@ -564,6 +574,7 @@ class CloudSync(threading.Thread):
         # signs this machine's changes; ties in updated_at are broken by it (default: the desktop)
         self.device = cloud.get("device") or "desktop"
         self.stop_event = threading.Event()
+        self.lock = threading.Lock()  # one round at a time (background loop vs. panel button)
 
     def _post(self, path, body):
         import urllib.request
@@ -596,17 +607,37 @@ class CloudSync(threading.Thread):
             resp = self._post("sync", {"since": 0, "changes": []})
         if dirty:
             self.store.mark_clean(dirty)
-        for w in resp.get("changes") or []:
+        pulled = resp.get("changes") or []
+        for w in pulled:
             self.store.upsert(Store.normalize(self._from_wire(w), "desktop"), dirty=False)
         new_seq = resp.get("seq")
         if new_seq is not None and new_seq != seq:
             self.cfg["cloud"]["seq"] = new_seq
             save_config(self.cfg)
+        return len(dirty), len(pulled)
+
+    def sync_now(self):
+        """One immediate round for the panel button; the error text never carries URL or token."""
+        import urllib.error
+        if not self.lock.acquire(timeout=20):
+            return {"ok": False, "error": "busy"}
+        try:
+            pushed, pulled = self._sync_once()
+            return {"ok": True, "pushed": pushed, "pulled": pulled}
+        except urllib.error.HTTPError as exc:
+            return {"ok": False, "error": "hub answered %d" % exc.code}
+        except (urllib.error.URLError, OSError):
+            return {"ok": False, "error": "hub unreachable"}
+        except Exception as exc:
+            return {"ok": False, "error": type(exc).__name__}
+        finally:
+            self.lock.release()
 
     def run(self):
         while not self.stop_event.is_set():
             try:
-                self._sync_once()
+                with self.lock:
+                    self._sync_once()
             except Exception as exc:
                 print("cloud sync error: %s" % exc, file=sys.stderr, flush=True)
             self.stop_event.wait(self.interval)
@@ -716,7 +747,8 @@ def cmd_serve(args):
     threading.Thread(target=local.serve_forever, daemon=True).start()
     Reminder(Handler.store).start()
     if cfg.get("cloud", {}).get("enabled"):
-        CloudSync(Handler.store, cfg).start()
+        Handler.cloud = CloudSync(Handler.store, cfg)
+        Handler.cloud.start()
     mdns = Advertiser(cfg)
     mdns.start()
     print("plannerd: https :%d (LAN), http 127.0.0.1:%d (panel), cert %s…"
@@ -737,7 +769,8 @@ def serve_local_only(cfg):
     httpd = ThreadingHTTPServer(("127.0.0.1", cfg["local_port"]), Handler)
     Reminder(Handler.store, notify=False).start()
     if cfg.get("cloud", {}).get("enabled"):
-        CloudSync(Handler.store, cfg).start()
+        Handler.cloud = CloudSync(Handler.store, cfg)
+        Handler.cloud.start()
     else:
         print("cloud sync is off (no \"cloud\" in the config)", file=sys.stderr, flush=True)
     print("plannerd: local-only, http 127.0.0.1:%d" % cfg["local_port"], flush=True)
