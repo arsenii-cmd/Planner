@@ -85,3 +85,23 @@ List<Item> moveItems({
   }
   return out;
 }
+
+String _norm(String t) => t.trim().toLowerCase().split(RegExp(r'\s+')).join(' ');
+
+/// Events from [candidates] that duplicate [placed] series occurrences: same date and
+/// normalised title, not done, not deleted, and not part of the same series.
+List<Item> duplicatesOf(List<Item> placed, List<Item> candidates) {
+  final live = placed.where((o) => !o.deleted && o.series != null && o.date != null).toList();
+  final seriesIds = {for (final o in live) o.series};
+  final keys = {for (final o in live) '${o.date}|${_norm(o.title)}'};
+  return [
+    for (final c in candidates)
+      if (c.kind == ItemKind.event &&
+          !c.deleted &&
+          !c.done &&
+          c.date != null &&
+          !seriesIds.contains(c.series) &&
+          keys.contains('${c.date}|${_norm(c.title)}'))
+        c
+  ];
+}

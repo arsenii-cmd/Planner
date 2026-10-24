@@ -125,6 +125,8 @@ class _EditScreenState extends State<EditScreen> {
   }
 
   Future<void> _openMove() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final nav = Navigator.of(context);
     final item = widget.item;
     final series = item.series == null ? <Item>[] : await LocalDb.instance.seriesItems(item.series!);
     if (!mounted) return;
@@ -163,8 +165,14 @@ class _EditScreenState extends State<EditScreen> {
       unit: r.onlyThis ? null : r.unit,
       count: r.count,
     );
-    await LocalDb.instance.saveAll(out);
-    if (mounted) Navigator.pop(context);
+    final removed = r.onlyThis ? 0 : await LocalDb.instance.saveDeduped(out);
+    if (r.onlyThis) await LocalDb.instance.saveAll(out);
+    _announce(messenger, removed);
+    nav.pop();
+  }
+
+  void _announce(ScaffoldMessengerState m, int removed) {
+    if (removed > 0) m.showSnackBar(SnackBar(content: Text('Убрано повторов: $removed')));
   }
 
   String? get _seriesSummary {
@@ -184,6 +192,7 @@ class _EditScreenState extends State<EditScreen> {
   }
 
   Future<void> _save() async {
+    final messenger = ScaffoldMessenger.of(context);
     if (_title.text.trim().isEmpty && _body.text.trim().isEmpty) {
       Navigator.pop(context);
       return;
@@ -200,10 +209,11 @@ class _EditScreenState extends State<EditScreen> {
     if (widget.isNew && _repeat != null && _repeatCount > 1 && it.date != null) {
       // N occurrences in one series, the chosen day included.
       it.series = const Uuid().v4();
-      await LocalDb.instance.saveAll([
+      final removed = await LocalDb.instance.saveDeduped([
         for (var i = 0; i < _repeatCount; i++)
           i == 0 ? it : it.copyWith(id: const Uuid().v4(), date: shiftDate(it.date!, _repeat!, i)),
       ]);
+      _announce(messenger, removed);
     } else if (!widget.isNew && it.series != null) {
       final scope = await _askScope('Изменить');
       if (scope == null) return;
@@ -212,7 +222,7 @@ class _EditScreenState extends State<EditScreen> {
       } else {
         // Same text/time/reminder everywhere; each occurrence keeps its own date and done flag.
         final others = (await LocalDb.instance.seriesItems(it.series!)).where((o) => o.id != it.id);
-        await LocalDb.instance.saveAll([
+          final removed = await LocalDb.instance.saveDeduped([
           it,
           for (final o in others)
             o
@@ -222,6 +232,7 @@ class _EditScreenState extends State<EditScreen> {
               ..endTime = it.endTime
               ..remind = it.remind,
         ]);
+        _announce(messenger, removed);
       }
     } else {
       await LocalDb.instance.save(it);

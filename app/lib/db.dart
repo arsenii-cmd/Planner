@@ -3,6 +3,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import 'models.dart';
+import 'move.dart';
 
 /// Local copy of all items. Every local edit is marked dirty until the
 /// laptop has accepted it, so the app works fully offline.
@@ -97,6 +98,16 @@ class LocalDb extends ChangeNotifier {
       }
     });
     notifyListeners();
+  }
+
+  /// Saves [items] and, if they form a repeating series, soft-deletes same-title duplicates
+  /// from other series on the same days in the same transaction. Returns how many were removed.
+  Future<int> saveDeduped(List<Item> items) async {
+    final dates = [for (final o in items) if (!o.deleted && o.series != null && o.date != null) o.date!]..sort();
+    var dupes = <Item>[];
+    if (dates.isNotEmpty) dupes = duplicatesOf(items, await range(dates.first, dates.last));
+    await saveAll([...items, for (final d in dupes) d..deleted = true]);
+    return dupes.length;
   }
 
   Future<Item?> get(String id) async {

@@ -79,4 +79,21 @@ void main() {
     final m = [ev('a', '2026-10-01'), ev('b', '2026-11-01')];
     expect(inferUnit(m, m[0]), RepeatUnit.month);
   });
+
+  test('duplicatesOf', () {
+    final placed = [ev('a', '2026-10-01', series: 'S'), ev('b', '2026-10-08', series: 'S')]
+      ..forEach((e) => e.title = 'ЕГЭ');
+    Item c(String id, String date, {String title = '  егэ ', String? series, bool done = false, ItemKind kind = ItemKind.event}) =>
+        Item(id: id, kind: kind, title: title, date: date, series: series, done: done);
+    final dupe = c('x', '2026-10-01', series: 'T');
+    final r = duplicatesOf(placed, [
+      dupe,
+      c('d', '2026-10-01', done: true),
+      c('t', '2026-10-01', title: 'other'),
+      c('s', '2026-10-08', series: 'S'),
+      c('k', '2026-10-08', kind: ItemKind.task),
+      c('o', '2026-10-02'),
+    ]);
+    expect(r.map((e) => e.id), ['x']);
+  });
 }
