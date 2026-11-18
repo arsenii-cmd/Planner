@@ -7,6 +7,7 @@ import '../models.dart';
 import '../move.dart';
 import '../reminders.dart';
 import '../theme.dart';
+import 'attachments.dart';
 
 Future<void> openEditor(BuildContext context, Item item, {bool isNew = false}) {
   return Navigator.of(context)
@@ -74,8 +75,18 @@ class _EditScreenState extends State<EditScreen> {
 
   ItemKind get _kind => widget.item.kind;
 
+  bool _saved = false;
+
   @override
   void dispose() {
+    // A new task/event closed without saving: drop the files attached to it meanwhile.
+    if (widget.isNew && !_saved) {
+      LocalDb.instance.files(widget.item.id).then((fs) async {
+        for (final f in fs) {
+          await deleteFileItem(f);
+        }
+      });
+    }
     _title.dispose();
     _body.dispose();
     super.dispose();
@@ -85,6 +96,8 @@ class _EditScreenState extends State<EditScreen> {
         ItemKind.event => 'Событие',
         ItemKind.task => 'Задача',
         ItemKind.note => 'Заметка',
+        ItemKind.file => 'Файл',
+        ItemKind.folder => 'Папка',
       };
 
   Future<void> _pickDate() async {
@@ -332,6 +345,7 @@ class _EditScreenState extends State<EditScreen> {
     } else {
       await LocalDb.instance.save(it);
     }
+    _saved = true;
     if (mounted) Navigator.pop(context);
   }
 
@@ -401,6 +415,7 @@ class _EditScreenState extends State<EditScreen> {
               ItemKind.event => 'Название события',
               ItemKind.task => 'Что сделать',
               ItemKind.note => 'Заголовок',
+              ItemKind.file || ItemKind.folder => 'Название',
             },
             prefixIcon: const Icon(Icons.edit_rounded, color: P.accent, size: 20),
             contentPadding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
@@ -558,6 +573,10 @@ class _EditScreenState extends State<EditScreen> {
             ),
           ),
         ),
+        if (_kind == ItemKind.event || _kind == ItemKind.task) ...[
+          const SizedBox(height: 12),
+          AttachmentsSection(parentId: widget.item.id),
+        ],
       ]),
     );
   }

@@ -42,4 +42,23 @@ class CloudCrypto {
     );
     return jsonDecode(utf8.decode(clear)) as Map<String, dynamic>;
   }
+
+  /// Raw bytes (file content): nonce[12] || ciphertext || tag[16], no base64, no AAD.
+  Future<Uint8List> encryptBytes(List<int> plain) async {
+    final box = await _algorithm.encrypt(plain, secretKey: SecretKey(keyBytes));
+    return Uint8List.fromList([...box.nonce, ...box.cipherText, ...box.mac.bytes]);
+  }
+
+  Future<Uint8List> decryptBytes(List<int> raw) async {
+    if (raw.length < _nonceLength + _macLength) throw const FormatException('encrypted file too short');
+    final clear = await _algorithm.decrypt(
+      SecretBox(
+        raw.sublist(_nonceLength, raw.length - _macLength),
+        nonce: raw.sublist(0, _nonceLength),
+        mac: Mac(raw.sublist(raw.length - _macLength)),
+      ),
+      secretKey: SecretKey(keyBytes),
+    );
+    return Uint8List.fromList(clear);
+  }
 }

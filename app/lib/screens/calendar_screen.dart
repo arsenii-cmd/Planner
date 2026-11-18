@@ -118,11 +118,12 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   Future<void> _deleteWithUndo(Item item) async {
     HapticFeedback.mediumImpact();
-    await LocalDb.instance.remove(item);
+    // Children (attachments) are only deleted once the undo window has closed: a deleted file
+    // item makes the server drop the file content for good.
+    await LocalDb.instance.remove(item, cascade: false);
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
+    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+    final bar = messenger.showSnackBar(SnackBar(
         content: Text('«${item.displayTitle}» удалено'),
         action: SnackBarAction(
           label: 'Вернуть',
@@ -131,7 +132,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
             LocalDb.instance.save(item);
           },
         ),
-      ));
+    ));
+    bar.closed.then((reason) {
+      if (reason != SnackBarClosedReason.action) LocalDb.instance.cascadeDeleted(item.id);
+    });
   }
 
   @override

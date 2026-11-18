@@ -5,17 +5,20 @@ import 'package:intl/intl.dart';
 import '../db.dart';
 import '../models.dart';
 import '../theme.dart';
+import 'attachments.dart';
 import 'edit_screen.dart';
 
 class NotesScreen extends StatefulWidget {
-  const NotesScreen({super.key});
+  /// [folder] = the folder being viewed; null = the notes root (the tab itself).
+  const NotesScreen({super.key, this.folder});
+  final Item? folder;
 
   @override
   State<NotesScreen> createState() => _NotesScreenState();
 }
 
 class _NotesScreenState extends State<NotesScreen> {
-  List<Item>? _notes;
+  List<Item>? _items;
 
   @override
   void initState() {
@@ -31,42 +34,212 @@ class _NotesScreenState extends State<NotesScreen> {
   }
 
   Future<void> _load() async {
-    final notes = await LocalDb.instance.notes();
-    if (mounted) setState(() => _notes = notes);
+    final items = await LocalDb.instance.folderContents(widget.folder?.id);
+    if (mounted) setState(() => _items = items);
+  }
+
+  Future<void> _newFolder() async {
+    final name = await _askName(context, 'Новая папка', '');
+    if (name == null) return;
+    await LocalDb.instance.save(Item(kind: ItemKind.folder, title: name, parent: widget.folder?.id));
+  }
+
+  Future<void> _addMenu() async {
+    final act = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.create_new_folder_rounded),
+            title: const Text('Новая папка'),
+            onTap: () => Navigator.pop(context, 'folder'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.attach_file_rounded),
+            title: const Text('Прикрепить файл'),
+            onTap: () => Navigator.pop(context, 'file'),
+          ),
+        ]),
+      ),
+    );
+    if (!mounted) return;
+    if (act == 'folder') await _newFolder();
+    if (act == 'file') {
+      // ignore: use_build_context_synchronously
+      await pickAndAttach(context, widget.folder?.id);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final notes = _notes;
-    return Scaffold(
+    final items = _items;
+    final folder = widget.folder;
+    final body = Scaffold(
       backgroundColor: Colors.transparent,
-      floatingActionButton: OpenContainer(
-        transitionDuration: const Duration(milliseconds: 420),
-        openColor: P.base,
-        closedColor: P.accent,
-        middleColor: P.mantle,
-        closedElevation: 2,
-        closedShape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        closedBuilder: (context, open) => SizedBox(
-          width: 56,
-          height: 56,
-          child: InkWell(onTap: open, child: const Icon(Icons.add_rounded, size: 30, color: P.base)),
+      floatingActionButton: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.end, children: [
+        FloatingActionButton.small(
+          heroTag: 'notes-add-more-${folder?.id}',
+          onPressed: _addMenu,
+          tooltip: 'Папка или файл',
+          backgroundColor: P.surface1,
+          foregroundColor: P.accent,
+          child: const Icon(Icons.create_new_folder_outlined),
         ),
-        openBuilder: (context, _) => EditScreen(item: Item(kind: ItemKind.note), isNew: true),
-      ),
-      body: notes == null
+        const SizedBox(height: 12),
+        OpenContainer(
+          transitionDuration: const Duration(milliseconds: 420),
+          openColor: P.base,
+          closedColor: P.accent,
+          middleColor: P.mantle,
+          closedElevation: 2,
+          closedShape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          closedBuilder: (context, open) => SizedBox(
+            width: 56,
+            height: 56,
+            child: InkWell(onTap: open, child: const Icon(Icons.add_rounded, size: 30, color: P.base)),
+          ),
+          openBuilder: (context, _) =>
+              EditScreen(item: Item(kind: ItemKind.note, parent: folder?.id), isNew: true),
+        ),
+      ]),
+      body: items == null
           ? const SizedBox.shrink()
-          : notes.isEmpty
-              ? const EnterAnimation(child: _EmptyNotes())
-              : _NotesGrid(notes: notes),
+          : items.isEmpty
+              ? EnterAnimation(child: _EmptyNotes(inFolder: folder != null))
+              : _NotesList(items: items),
+    );
+    if (folder == null) return body;
+    return Scaffold(
+      appBar: AppBar(title: Text(folder.title.isEmpty ? 'Папка' : folder.title)),
+      body: body,
+    );
+  }
+}
+
+Future<String?> _askName(BuildContext context, String title, String initial) {
+  final c = TextEditingController(text: initial);
+  return showDialog<String>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text(title),
+      content: TextField(
+        controller: c,
+        autofocus: true,
+        textCapitalization: TextCapitalization.sentences,
+        decoration: const InputDecoration(hintText: 'Название'),
+        onSubmitted: (v) => Navigator.pop(context, v.trim().isEmpty ? null : v.trim()),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, c.text.trim().isEmpty ? null : c.text.trim()),
+          child: const Text('Готово'),
+        ),
+      ],
+    ),
+  );
+}
+
+/// Folders and files as rows on top, then the notes in the staggered grid.
+class _NotesList extends StatelessWidget {
+  const _NotesList({required this.items});
+  final List<Item> items;
+
+  @override
+  Widget build(BuildContext context) {
+    final folders = items.where((i) => i.kind == ItemKind.folder).toList();
+    final files = items.where((i) => i.kind == ItemKind.file).toList();
+    final notes = items.where((i) => i.kind == ItemKind.note).toList();
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 160),
+      child: Column(children: [
+        for (final f in folders)
+          Padding(padding: const EdgeInsets.only(bottom: 8), child: _FolderTile(folder: f)),
+        for (final f in files) Padding(padding: const EdgeInsets.only(bottom: 8), child: FileTile(file: f, card: true)),
+        if (notes.isNotEmpty) _NotesGrid(notes: notes, padded: false),
+      ]),
+    );
+  }
+}
+
+class _FolderTile extends StatelessWidget {
+  const _FolderTile({required this.folder});
+  final Item folder;
+
+  Future<void> _menu(BuildContext context) async {
+    final act = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.drive_file_rename_outline_rounded),
+            title: const Text('Переименовать'),
+            onTap: () => Navigator.pop(context, 'rename'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.delete_outline_rounded, color: P.red),
+            title: const Text('Удалить папку'),
+            onTap: () => Navigator.pop(context, 'del'),
+          ),
+        ]),
+      ),
+    );
+    if (!context.mounted || act == null) return;
+    if (act == 'rename') {
+      final name = await _askName(context, 'Переименовать папку', folder.title);
+      if (name != null) await LocalDb.instance.save(folder..title = name);
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Удалить папку «${folder.title}»?'),
+        content: const Text('Вместе с ней удалятся все заметки, файлы и папки внутри.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Удалить')),
+        ],
+      ),
+    );
+    if (ok == true) await LocalDb.instance.remove(folder); // cascades to children
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: P.mantle,
+      borderRadius: BorderRadius.circular(kRadius),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(kRadius),
+        onTap: () => Navigator.of(context)
+            .push(MaterialPageRoute<void>(builder: (_) => NotesScreen(folder: folder))),
+        onLongPress: () => _menu(context),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+          child: Row(children: [
+            const Icon(Icons.folder_rounded, color: P.sand, size: 26),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(folder.title.isEmpty ? 'Папка' : folder.title,
+                  maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+            ),
+            IconButton(
+              icon: const Icon(Icons.more_vert_rounded, size: 20, color: P.subtext0),
+              onPressed: () => _menu(context),
+              tooltip: 'Действия',
+            ),
+          ]),
+        ),
+      ),
     );
   }
 }
 
 /// Two-column staggered layout: each note goes into the currently shorter column.
 class _NotesGrid extends StatelessWidget {
-  const _NotesGrid({required this.notes});
+  const _NotesGrid({required this.notes, this.padded = true});
   final List<Item> notes;
+  final bool padded;
 
   @override
   Widget build(BuildContext context) {
@@ -80,14 +253,11 @@ class _NotesGrid extends StatelessWidget {
       heights[c] += h;
       columns[c].add(EnterAnimation(key: ValueKey(n.id), index: i, child: _NoteCard(note: n)));
     }
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 100),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Expanded(child: Column(children: columns[0])),
-        const SizedBox(width: 10),
-        Expanded(child: Column(children: columns[1])),
-      ]),
-    );
+    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Expanded(child: Column(children: columns[0])),
+      const SizedBox(width: 10),
+      Expanded(child: Column(children: columns[1])),
+    ]);
   }
 }
 
@@ -142,17 +312,19 @@ class _NoteCard extends StatelessWidget {
 }
 
 class _EmptyNotes extends StatelessWidget {
-  const _EmptyNotes();
+  const _EmptyNotes({this.inFolder = false});
+  final bool inFolder;
 
   @override
   Widget build(BuildContext context) {
-    return const Center(
+    return Center(
       child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Icon(Icons.edit_note_rounded, size: 56, color: P.surface2),
-        SizedBox(height: 10),
-        Text('Заметок пока нет', style: TextStyle(color: P.subtext1, fontSize: 16)),
-        SizedBox(height: 2),
-        Text('Они появятся и на ноуте', style: TextStyle(color: P.subtext1, fontSize: 12)),
+        const Icon(Icons.edit_note_rounded, size: 56, color: P.surface2),
+        const SizedBox(height: 10),
+        Text(inFolder ? 'В папке пусто' : 'Заметок пока нет',
+            style: const TextStyle(color: P.subtext1, fontSize: 16)),
+        const SizedBox(height: 2),
+        if (!inFolder) const Text('Они появятся и на ноуте', style: TextStyle(color: P.subtext1, fontSize: 12)),
       ]),
     );
   }

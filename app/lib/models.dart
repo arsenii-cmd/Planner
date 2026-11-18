@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
 
@@ -5,13 +7,16 @@ import 'crypto.dart';
 
 /// Fields folded into the encrypted "blob" for cloud sync - kept in exact sync with
 /// BLOB_FIELDS in server/plannerd.py.
-const _kBlobFields = ['title', 'body', 'date', 'start_time', 'end_time', 'done', 'color', 'remind', 'series'];
+const _kBlobFields = ['title', 'body', 'date', 'start_time', 'end_time', 'done', 'color', 'remind', 'series', 'parent', 'meta'];
 
 /// Device id sent to the laptop. Conflicts are resolved by (updatedAt, device),
 /// so it must match what the server compares against.
 const kDevice = 'phone';
 
-enum ItemKind { event, task, note }
+enum ItemKind { event, task, note, file, folder }
+
+/// Kinds that live in the calendar (day lists, widget, reminders).
+const calendarKinds = [ItemKind.event, ItemKind.task];
 
 final _dateFmt = DateFormat('yyyy-MM-dd');
 
@@ -31,6 +36,10 @@ class Item {
     this.color,
     this.remind,
     this.series,
+    this.parent,
+    this.meta,
+    this.localPath,
+    this.uploaded = true,
     int? updatedAt,
     this.deleted = false,
     this.device = kDevice,
@@ -48,6 +57,10 @@ class Item {
   String? color;
   int? remind; // minutes before startTime, null = no reminder
   String? series; // shared id of a repeating event's occurrences
+  String? parent; // id of the folder/task/event this note or file belongs to, null = notes root
+  Map<String, dynamic>? meta; // file: {"mime": ..., "size": ...}
+  String? localPath; // local-only: cached plain copy of a file's content
+  bool uploaded; // local-only: file content is on the server
   int updatedAt;
   bool deleted;
   String device;
@@ -68,6 +81,8 @@ class Item {
     return device.compareTo(other.device) > 0;
   }
 
+  int get fileSize => (meta?['size'] as num?)?.toInt() ?? 0;
+
   void touch() {
     updatedAt = DateTime.now().millisecondsSinceEpoch;
     device = kDevice;
@@ -85,6 +100,10 @@ class Item {
         color: j['color'] as String?,
         remind: (j['remind'] as num?)?.toInt(),
         series: j['series'] as String?,
+        parent: j['parent'] as String?,
+        meta: _parseMeta(j['meta']),
+        localPath: j['local_path'] as String?,
+        uploaded: j['uploaded'] == null || j['uploaded'] == true || j['uploaded'] == 1,
         updatedAt: (j['updated_at'] as num).toInt(),
         deleted: j['deleted'] == true || j['deleted'] == 1,
         device: (j['device'] ?? '') as String,
@@ -102,6 +121,8 @@ class Item {
         'color': color,
         'remind': remind,
         'series': series,
+        'parent': parent,
+        'meta': meta == null ? null : jsonEncode(meta),
         'updated_at': updatedAt,
         'deleted': deleted,
         'device': device,
@@ -148,6 +169,10 @@ class Item {
         'color': color,
         'remind': remind,
         'series': series,
+        'parent': parent,
+        'meta': meta == null ? null : jsonEncode(meta),
+        'local_path': localPath,
+        'uploaded': uploaded ? 1 : 0,
         'updated_at': updatedAt,
         'deleted': deleted ? 1 : 0,
         'device': device,
@@ -155,6 +180,10 @@ class Item {
       };
 
   Item copyWith({String? id, String? date, String? series}) => Item(
+        parent: parent,
+        meta: meta,
+        localPath: localPath,
+        uploaded: uploaded,
         id: id ?? this.id,
         kind: kind,
         title: title,
@@ -172,6 +201,18 @@ class Item {
       );
 
   factory Item.fromRow(Map<String, Object?> r) => Item.fromJson(r.cast<String, dynamic>());
+}
+
+Map<String, dynamic>? _parseMeta(Object? v) {
+  if (v == null) return null;
+  if (v is Map) return v.cast<String, dynamic>();
+  if (v is String && v.isNotEmpty) {
+    try {
+      final d = jsonDecode(v);
+      if (d is Map) return d.cast<String, dynamic>();
+    } catch (_) {}
+  }
+  return null;
 }
 
 enum RepeatUnit { day, week, month }

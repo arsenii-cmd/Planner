@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'crypto.dart';
 import 'db.dart';
+import 'files.dart';
 import 'models.dart';
 import 'reminders.dart';
 
@@ -196,6 +197,19 @@ class SyncService extends ChangeNotifier {
         'Content-Type': 'application/json; charset=utf-8',
       };
 
+  // --- used by FileService (lib/files.dart) ---
+  CloudCrypto? get crypto => _crypto;
+  http.Client get client => _http;
+  Map<String, String> get authHeader => {'Authorization': 'Bearer ${pair!.token}'};
+
+  /// Full URL of `/api/<path>` on the paired server, or null when unpaired / the laptop is not found.
+  Future<Uri?> endpoint(String path) async {
+    if (pair == null) return null;
+    if (isCloud) return _url(pair!.url!, path);
+    final h = host ?? await _findHost();
+    return h == null ? null : _url(h, path);
+  }
+
   Future<bool> _ping(String h) async {
     try {
       final r = await _http
@@ -290,6 +304,7 @@ class SyncService extends ChangeNotifier {
       state = SyncState.ok;
       error = null;
       await Reminders.reschedule();
+      unawaited(FileService.instance.uploadPending());
     } on _AuthError {
       state = SyncState.error;
       error = isCloud ? 'Сервер не принял ключ — сопряги заново' : 'Ноут не принял ключ — сопряги заново';

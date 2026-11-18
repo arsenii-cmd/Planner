@@ -26,6 +26,7 @@ Future<void> main() async {
   ));
   await initializeDateFormatting('ru_RU');
   await LocalDb.instance.carryOverTasks(dateKey(DateTime.now()));
+  await LocalDb.instance.sweepOrphans();
   await SyncService.instance.load();
   await Reminders.init();
   runApp(const PlannerApp());
