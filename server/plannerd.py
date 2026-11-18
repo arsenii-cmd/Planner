@@ -12,6 +12,8 @@ plain HTTP on 127.0.0.1:<local_port> for the Serpantinum panel):
   POST /api/items/<id>/delete
   POST /api/series/<series>/delete
   POST /api/quick          {"text", "date"?} -> parse Russian free text ("завтра 18:00 занятие"), create it
+  PUT/GET/HEAD /api/files/<id>       -> attachment bytes (<= 100 MB, DATA_DIR/files/<id>)
+  POST /api/convert?to=pdf            -> docx/doc/odt/rtf bytes in, PDF out (soffice, in /dev/shm)
   POST /api/sync           {"since": seq, "changes": [item...]}
                            -> {"seq": seq, "changes": [item...]}
 Requests from loopback need no token; everything else needs
@@ -49,12 +51,15 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -72,13 +77,20 @@ DEFAULT_PORT = 47210
 DEFAULT_LOCAL_PORT = 47211
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "planner"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "planner"
-KINDS = ("event", "task", "note")
+KINDS = ("event", "task", "note", "file", "folder")
+PANEL_KINDS = ("event", "task", "note")  # what /api/items shows when no kind is asked for
+MAX_FILE = 100 * 1024 * 1024
+MAX_CONVERT = 30 * 1024 * 1024
+CHUNK = 1024 * 1024
+FILE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+CONVERT_EXTS = ("docx", "doc", "odt", "rtf")
+CONVERT_LOCK = threading.Lock()
 FIELDS = ("id", "kind", "title", "body", "date", "start_time", "end_time",
-          "done", "color", "remind", "series", "updated_at", "deleted", "device", "blob")
+          "done", "color", "remind", "series", "updated_at", "deleted", "device", "blob", "parent", "meta")
 
 # Fields folded into the encrypted "blob" for cloud sync; the server (and anyone who only
 # has the cleartext columns) never sees these for a cloud-mode item.
-BLOB_FIELDS = ("title", "body", "date", "start_time", "end_time", "done", "color", "remind", "series")
+BLOB_FIELDS = ("title", "body", "date", "start_time", "end_time", "done", "color", "remind", "series", "parent", "meta")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -93,6 +105,8 @@ CREATE TABLE IF NOT EXISTS items (
     color       TEXT,
     remind      INTEGER,
     series      TEXT,
+    parent      TEXT,
+    meta        TEXT,
     updated_at  INTEGER NOT NULL,
     deleted     INTEGER NOT NULL DEFAULT 0,
     device      TEXT NOT NULL DEFAULT '',
@@ -166,6 +180,7 @@ class Store:
         self.db.executescript(SCHEMA)
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(items)")}
         for col, decl in (("remind", "INTEGER"), ("series", "TEXT"), ("blob", "TEXT"),
+                          ("parent", "TEXT"), ("meta", "TEXT"),
                           ("dirty", "INTEGER NOT NULL DEFAULT 0")):  # older databases
             if col not in cols:
                 self.db.execute("ALTER TABLE items ADD COLUMN %s %s" % (col, decl))
@@ -211,6 +226,8 @@ class Store:
                 "color": raw.get("color") or None,
                 "remind": Store._remind(raw.get("remind")),
                 "series": str(raw["series"]) if raw.get("series") else None,
+                "parent": str(raw["parent"])[:64] if raw.get("parent") else None,
+                "meta": Store._meta(raw.get("meta")),
             }
         item.update({
             "id": str(raw.get("id") or uuid.uuid4()),
@@ -223,6 +240,17 @@ class Store:
         if blob is None and kind in ("event", "task") and not item["date"] and not item["deleted"]:
             raise ValueError("%s needs a date" % kind)
         return item
+
+    @staticmethod
+    def _meta(value):
+        if value is None or value == "":
+            return None
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        value = str(value)
+        if len(value) > 4000:
+            raise ValueError("meta too long")
+        return value
 
     @staticmethod
     def _remind(value):
@@ -277,6 +305,7 @@ class Store:
     def range(self, date_from, date_to, kinds, text=None):
         q = "SELECT * FROM items WHERE deleted = 0 AND date >= ? AND date <= ?"
         args = [date_from, date_to]
+        kinds = kinds or list(PANEL_KINDS)
         if kinds:
             q += " AND kind IN (%s)" % ", ".join("?" for _ in kinds)
             args += kinds
@@ -369,7 +398,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _authorized(self):
         if self.trust_loopback and self.client_address[0] in ("127.0.0.1", "::1"):
@@ -407,6 +437,10 @@ class Handler(BaseHTTPRequestHandler):
                 kinds = [k for k in qs.get("kind", [""])[0].split(",") if k]
                 text = qs.get("q", [""])[0].strip()
                 return self._send(200, self.store.range(date_from, date_to, kinds, text))
+            if len(parts) == 3 and parts[:2] == ["api", "files"] and method in ("PUT", "GET", "HEAD"):
+                return self._file(method, parts[2])
+            if method == "POST" and parts == ["api", "convert"]:
+                return self._convert(parse_qs(url.query))
             if method == "GET" and parts == ["api", "notes"]:
                 return self._send(200, self.store.notes())
             if method == "POST" and parts == ["api", "items"]:
@@ -437,7 +471,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not cur:
                     return self._send(404, {"error": "not found"})
                 cur.update(deleted=True, updated_at=now_ms(), device="laptop")
-                self.store.upsert(Store.normalize(cur, "laptop"))
+                if self.store.upsert(Store.normalize(cur, "laptop")):
+                    self._drop_content(cur)
                 return self._send(200, {"ok": True})
             if method == "POST" and parts == ["api", "sync"]:
                 body = self._json_body()
@@ -447,7 +482,9 @@ class Handler(BaseHTTPRequestHandler):
                 if self.require_blob and any(not (isinstance(c, dict) and c.get("blob")) for c in changes):
                     return self._send(400, {"error": self.NEED_BLOB})
                 for raw in changes:
-                    self.store.upsert(Store.normalize(raw, "phone"))
+                    item = Store.normalize(raw, "phone")
+                    if self.store.upsert(item):
+                        self._drop_content(item)
                 return self._send(200, {
                     "seq": self.store.current_seq(),
                     "changes": self.store.since(since),
@@ -455,6 +492,122 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             return self._send(400, {"error": str(exc)})
         return self._send(404, {"error": "not found"})
+
+    @staticmethod
+    def _drop_content(item):
+        """A kind=file tombstone also removes the stored bytes."""
+        if item.get("kind") == "file" and item.get("deleted") and FILE_ID.match(item["id"]):
+            (DATA_DIR / "files" / item["id"]).unlink(missing_ok=True)
+
+    def _file(self, method, file_id):
+        if not FILE_ID.match(file_id):
+            return self._send(400, {"error": "bad file id"})
+        path = DATA_DIR / "files" / file_id
+        if method == "PUT":
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                self.close_connection = True
+                return self._send(411, {"error": "Content-Length required"})
+            try:
+                length = int(raw_len)
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                self.close_connection = True
+                return self._send(400, {"error": "bad Content-Length"})
+            if length > MAX_FILE:
+                self.close_connection = True  # body is not read
+                return self._send(413, {"error": "file too large"})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.parent / ("%s.%s.tmp" % (file_id, secrets.token_hex(4)))  # ids have no dots
+            try:
+                left = length
+                with open(tmp, "wb") as f:
+                    while left:
+                        chunk = self.rfile.read(min(CHUNK, left))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        left -= len(chunk)
+                if left:
+                    self.close_connection = True
+                    return self._send(400, {"error": "body shorter than Content-Length"})
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return self._send(200, {"ok": True, "size": length})
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return self._send(404, {"error": "not found"})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        if method == "GET":
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(CHUNK)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+
+    def _convert(self, qs):
+        if qs.get("to", [""])[0] != "pdf":
+            return self._send(400, {"error": "only to=pdf"})
+        soffice = shutil.which("soffice") or shutil.which("libreoffice")
+        if not soffice:
+            return self._send(501, {"error": "convert unavailable"})
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            return self._send(411, {"error": "Content-Length required"})
+        if length > MAX_CONVERT:
+            self.close_connection = True
+            return self._send(413, {"error": "document too large"})
+        ext = os.path.splitext(self.headers.get("X-Filename") or "")[1].lstrip(".").lower()
+        if ext not in CONVERT_EXTS:
+            ext = "docx"
+        data = self.rfile.read(length)
+        if len(data) < length:
+            return self._send(400, {"error": "body shorter than Content-Length"})
+        if not CONVERT_LOCK.acquire(timeout=30):
+            return self._send(503, {"error": "converter busy"})
+        started = time.time()
+        tmp = tempfile.mkdtemp(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, prefix="plannerconv-")
+        try:
+            src = os.path.join(tmp, "in." + ext)
+            with open(src, "wb") as f:
+                f.write(data)
+            del data
+            try:
+                subprocess.run([soffice, "--headless", "--norestore",
+                                "-env:UserInstallation=file://%s/profile" % tmp,
+                                "--convert-to", "pdf", "--outdir", tmp, src],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=90, check=True, env=dict(os.environ, HOME=tmp))
+                with open(os.path.join(tmp, "in.pdf"), "rb") as f:
+                    pdf = f.read()
+            except (subprocess.SubprocessError, OSError):
+                return self._send(502, {"error": "conversion failed"})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            CONVERT_LOCK.release()
+        print("convert: %d bytes in, %d s" % (length, time.time() - started), flush=True)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Length", str(len(pdf)))
+        self.end_headers()
+        self.wfile.write(pdf)
+
+    def do_PUT(self):
+        self._dispatch("PUT")
+
+    def do_HEAD(self):
+        self._dispatch("HEAD")
 
     def do_GET(self):
         self._dispatch("GET")
@@ -732,7 +885,7 @@ def cmd_serve(args):
     ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(cert, key)
-    Handler.timeout = 20
+    Handler.timeout = 60
     httpd = ThreadingHTTPServer(("0.0.0.0", cfg["port"]), Handler)
     # Handshake happens lazily in the handler thread, so a stalled client can't block accept().
     httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
@@ -765,7 +918,7 @@ def cmd_serve(args):
 def serve_local_only(cfg):
     """Loopback only: no LAN port (nothing to pair with on the network), no mDNS, no
     notify-send (headless). The data comes and goes through CloudSync."""
-    Handler.timeout = 20
+    Handler.timeout = 60
     httpd = ThreadingHTTPServer(("127.0.0.1", cfg["local_port"]), Handler)
     Reminder(Handler.store, notify=False).start()
     if cfg.get("cloud", {}).get("enabled"):
@@ -788,7 +941,7 @@ def serve_behind_proxy(addr):
         return 2
     Handler.trust_loopback = False
     Handler.require_blob = True
-    Handler.timeout = 20
+    Handler.timeout = 60
     httpd = ThreadingHTTPServer((host.strip("[]"), int(port)), Handler)
     # No Reminder here: dates live only inside the encrypted blob in cloud mode, so this
     # server can't compute carry-over or a summary, and has no desktop to notify anyway.
