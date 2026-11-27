@@ -26,12 +26,17 @@ class CloudCrypto:
             raise ValueError("cloud key must be %d bytes" % KEY_BYTES)
         self.aesgcm = AESGCM(key)
 
-    def encrypt(self, obj) -> str:
+    def encrypt_bytes(self, data: bytes) -> bytes:
         nonce = os.urandom(NONCE_BYTES)
-        ct = self.aesgcm.encrypt(nonce, json.dumps(obj, ensure_ascii=False).encode(), None)
-        return base64.b64encode(nonce + ct).decode()
+        return nonce + self.aesgcm.encrypt(nonce, data, None)
+
+    def decrypt_bytes(self, data: bytes) -> bytes:
+        nonce, ciphertext = data[:NONCE_BYTES], data[NONCE_BYTES:]
+        return self.aesgcm.decrypt(nonce, ciphertext, None)
+
+    def encrypt(self, obj) -> str:
+        raw = self.encrypt_bytes(json.dumps(obj, ensure_ascii=False).encode())
+        return base64.b64encode(raw).decode()
 
     def decrypt(self, blob_b64: str):
-        raw = base64.b64decode(blob_b64)
-        nonce, ct = raw[:NONCE_BYTES], raw[NONCE_BYTES:]
-        return json.loads(self.aesgcm.decrypt(nonce, ct, None))
+        return json.loads(self.decrypt_bytes(base64.b64decode(blob_b64)))

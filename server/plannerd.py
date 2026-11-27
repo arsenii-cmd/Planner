@@ -49,7 +49,9 @@ Deletes are tombstones (deleted = 1) so they sync too.
 import argparse
 import base64
 import hashlib
+import io
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -82,6 +84,7 @@ PANEL_KINDS = ("event", "task", "note")  # what /api/items shows when no kind is
 MAX_FILE = 100 * 1024 * 1024
 MAX_CONVERT = 30 * 1024 * 1024
 CHUNK = 1024 * 1024
+FILE_CRYPTO_OVERHEAD = 28
 FILE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CONVERT_EXTS = ("docx", "doc", "odt", "rtf")
 CONVERT_LOCK = threading.Lock()
@@ -112,7 +115,8 @@ CREATE TABLE IF NOT EXISTS items (
     device      TEXT NOT NULL DEFAULT '',
     blob        TEXT,
     seq         INTEGER NOT NULL,
-    dirty       INTEGER NOT NULL DEFAULT 0
+    dirty       INTEGER NOT NULL DEFAULT 0,
+    uploaded    INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS items_date ON items(date);
 CREATE INDEX IF NOT EXISTS items_seq ON items(seq);
@@ -181,11 +185,12 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(items)")}
         for col, decl in (("remind", "INTEGER"), ("series", "TEXT"), ("blob", "TEXT"),
                           ("parent", "TEXT"), ("meta", "TEXT"),
-                          ("dirty", "INTEGER NOT NULL DEFAULT 0")):  # older databases
+                          ("dirty", "INTEGER NOT NULL DEFAULT 0"),
+                          ("uploaded", "INTEGER NOT NULL DEFAULT 1")):  # older databases
             if col not in cols:
                 self.db.execute("ALTER TABLE items ADD COLUMN %s %s" % (col, decl))
         self.db.commit()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
     def _next_seq(self):
         row = self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM items").fetchone()
@@ -258,7 +263,7 @@ class Store:
             return None
         return max(0, min(int(value), 7 * 24 * 60))
 
-    def upsert(self, item, dirty=True):
+    def upsert(self, item, dirty=True, uploaded=None):
         """Apply one change if it is newer. Returns True when stored.
 
         dirty=False marks a row as already caught up with the cloud (used when CloudSync
@@ -266,11 +271,14 @@ class Store:
         """
         with self.lock:
             cur = self.db.execute(
-                "SELECT updated_at, device FROM items WHERE id = ?", (item["id"],)
+                "SELECT updated_at, device, uploaded FROM items WHERE id = ?", (item["id"],)
             ).fetchone()
             if cur and (cur["updated_at"], cur["device"]) >= (item["updated_at"], item["device"]):
                 return False
             item = dict(item, seq=self._next_seq(), dirty=1 if dirty else 0)
+            if uploaded is None:
+                uploaded = cur["uploaded"] if cur else 1
+            item["uploaded"] = uploaded
             cols = ", ".join(item)
             marks = ", ".join("?" for _ in item)
             self.db.execute(
@@ -278,7 +286,66 @@ class Store:
                 tuple(item.values()),
             )
             self.db.commit()
+            self._drop_content(item)
             return True
+
+    @staticmethod
+    def _drop_content(item):
+        if item["kind"] == "file" and item["deleted"] and FILE_ID.fullmatch(item["id"]):
+            directory = DATA_DIR / "files"
+            (directory / item["id"]).unlink(missing_ok=True)
+            shutil.rmtree(DATA_DIR / "opened-files" / item["id"], ignore_errors=True)
+
+    def pending_files(self):
+        with self.lock:
+            return [row[0] for row in self.db.execute(
+                "SELECT id FROM items WHERE kind = 'file' AND deleted = 0 AND uploaded = 0"
+            )]
+
+    def mark_uploaded(self, file_id):
+        with self.lock, self.db:
+            self.db.execute("UPDATE items SET uploaded = 1 WHERE id = ?", (file_id,))
+
+    def children(self, parent):
+        with self.lock:
+            return [self._row(row) for row in self.db.execute(
+                "SELECT * FROM items WHERE parent IS ? AND deleted = 0 ORDER BY updated_at DESC",
+                (parent,),
+            )]
+
+    def require_parent(self, parent, kinds):
+        if parent is None:
+            return
+        item = self.get(parent)
+        if not item or item["deleted"] or item["kind"] not in kinds:
+            raise PanelError(404, "Папка или запись не найдена")
+
+    def delete_tree(self, roots, cascade):
+        with self.lock:
+            pending = list(roots)
+            seen = {}
+            while pending:
+                item = pending.pop()
+                item_id = item["id"]
+                if item_id in seen:
+                    continue
+                seen[item_id] = item
+                if cascade:
+                    pending.extend(self.children(item_id))
+            seq = self._next_seq()
+            with self.db:
+                for item in seen.values():
+                    if item["deleted"]:
+                        continue
+                    self.db.execute(
+                        "UPDATE items SET deleted = 1, updated_at = ?, device = 'laptop', "
+                        "seq = ?, dirty = 1 WHERE id = ?",
+                        (max(now_ms(), item["updated_at"] + 1), seq, item["id"]),
+                    )
+                    seq += 1
+            for item in seen.values():
+                self._drop_content(dict(item, deleted=True))
+            return len(seen)
 
     def dirty(self):
         """Local rows not yet pushed to the cloud."""
@@ -377,6 +444,36 @@ class Store:
             return [self._row(r) for r in rows]
 
 
+class PanelError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def convert_pdf(data, ext):
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        raise PanelError(501, "convert unavailable")
+    if not CONVERT_LOCK.acquire(timeout=30):
+        raise PanelError(503, "converter busy")
+    try:
+        with tempfile.TemporaryDirectory(dir="/dev/shm" if os.path.isdir("/dev/shm") else None,
+                                         prefix="plannerconv-") as directory:
+            tmp = Path(directory)
+            src = tmp / ("in." + ext)
+            src.write_bytes(data)
+            subprocess.run([soffice, "--headless", "--norestore",
+                            "-env:UserInstallation=" + (tmp / "profile").as_uri(),
+                            "--convert-to", "pdf", "--outdir", directory, str(src)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=90, check=True, env=dict(os.environ, HOME=directory))
+            return (tmp / "in.pdf").read_bytes()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PanelError(502, "conversion failed") from exc
+    finally:
+        CONVERT_LOCK.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "plannerd/%d" % VERSION
     store = None
@@ -409,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_body(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length > 5_000_000:
+        if not 0 <= length <= 5_000_000:
             raise ValueError("body too large")
         return json.loads(self.rfile.read(length) or b"{}")
 
@@ -430,6 +527,25 @@ class Handler(BaseHTTPRequestHandler):
             result = self.cloud.sync_now()
             return self._send(200 if result["ok"] else 502, result)
         try:
+            panel_endpoint = (
+                (method == "GET" and parts in (["api", "tree"], ["api", "attachments"]))
+                or (method == "POST" and parts in (["api", "folders"], ["api", "pick"]))
+                or (method == "POST" and len(parts) == 4 and parts[:2] == ["api", "files"]
+                    and parts[3] in ("open", "pdf"))
+            )
+            if panel_endpoint:
+                if (self.require_blob or not self.trust_loopback
+                        or self.client_address[0] not in ("127.0.0.1", "::1")
+                        or isinstance(self.connection, ssl.SSLSocket)
+                        or self.server.server_port != self.config.get("local_port", DEFAULT_LOCAL_PORT)):
+                    return self._send(403, {"error": "local only"})
+                if self.headers.get("Host") not in (
+                    "127.0.0.1:%d" % self.server.server_port, "localhost:%d" % self.server.server_port
+                ):
+                    return self._send(403, {"error": "local only"})
+                if method == "POST" and self.headers.get_content_type() != "application/json":
+                    return self._send(415, {"error": "application/json required"})
+                return self._send(200, self._panel(method, parts, parse_qs(url.query)))
             if method == "GET" and parts == ["api", "items"]:
                 qs = parse_qs(url.query)
                 date_from = qs.get("from", ["0000-01-01"])[0]
@@ -450,9 +566,16 @@ class Handler(BaseHTTPRequestHandler):
                 raw["updated_at"] = now_ms()
                 repeat = raw.pop("repeat", None)
                 item = Store.normalize(raw, "laptop")
-                if self.store.get(item["id"]):
-                    repeat = None  # editing an existing item never fans out
-                return self._send(200, self.store.create(item, repeat))
+                with self.store.lock:
+                    current = self.store.get(item["id"])
+                    if current:
+                        repeat = None  # editing an existing item never fans out
+                        if item["kind"] in ("note", "folder") and not item["blob"]:
+                            item["updated_at"] = max(item["updated_at"], current["updated_at"] + 1)
+                    if item["kind"] in ("note", "folder") and not item["deleted"]:
+                        self.store.require_parent(item["parent"], ("folder",))
+                    saved = self.store.create(item, repeat)
+                return self._send(200, saved)
             if method == "POST" and parts == ["api", "quick"]:
                 if self.require_blob:
                     return self._send(400, {"error": "quick add needs the text in the clear; "
@@ -460,20 +583,20 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._json_body()
                 return self._send(200, quick_add(self.store, str(body.get("text") or ""), body.get("date")))
             if method == "POST" and len(parts) == 4 and parts[:2] == ["api", "series"] and parts[3] == "delete":
-                stamp = now_ms()
-                items = self.store.series_items(parts[2])
-                for cur in items:
-                    cur.update(deleted=True, updated_at=stamp, device="laptop")
-                    self.store.upsert(Store.normalize(cur, "laptop"))
+                with self.store.lock:
+                    items = self.store.series_items(parts[2])
+                    self.store.delete_tree(items, cascade=not self.require_blob)
                 return self._send(200, {"deleted": len(items)})
             if method == "POST" and len(parts) == 4 and parts[:2] == ["api", "items"] and parts[3] == "delete":
-                cur = self.store.get(parts[2])
-                if not cur:
-                    return self._send(404, {"error": "not found"})
-                cur.update(deleted=True, updated_at=now_ms(), device="laptop")
-                if self.store.upsert(Store.normalize(cur, "laptop")):
-                    self._drop_content(cur)
-                return self._send(200, {"ok": True})
+                with self.store.lock:
+                    cur = self.store.get(parts[2])
+                    if not cur:
+                        return self._send(404, {"error": "not found"})
+                    count = self.store.delete_tree([cur], cascade=not self.require_blob)
+                result = {"ok": True}
+                if not self.require_blob:
+                    result["deleted"] = count
+                return self._send(200, result)
             if method == "POST" and parts == ["api", "sync"]:
                 body = self._json_body()
                 since = int(body.get("since") or 0)
@@ -483,21 +606,179 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, {"error": self.NEED_BLOB})
                 for raw in changes:
                     item = Store.normalize(raw, "phone")
-                    if self.store.upsert(item):
-                        self._drop_content(item)
+                    self.store.upsert(item)
                 return self._send(200, {
                     "seq": self.store.current_seq(),
                     "changes": self.store.since(since),
                 })
+        except PanelError as exc:
+            return self._send(exc.status, {"error": str(exc)})
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             return self._send(400, {"error": str(exc)})
         return self._send(404, {"error": "not found"})
 
+    def _panel(self, method, parts, qs):
+        if method == "GET":
+            with self.store.lock:
+                if parts[1] == "attachments":
+                    ids = dict.fromkeys(filter(None, qs.get("ids", [""])[0].split(",")))
+                    return {key: self._sorted_files(self.store.children(key)) for key in ids}
+                parent = qs.get("parent", [None])[0]
+                path = []
+                visited = set()
+                folder_id = parent
+                while folder_id is not None:
+                    if folder_id in visited:
+                        raise PanelError(409, "Цикл в пути папки")
+                    visited.add(folder_id)
+                    self.store.require_parent(folder_id, ("folder",))
+                    folder = self.store.get(folder_id)
+                    path.append({"id": folder_id, "title": folder["title"]})
+                    folder_id = folder["parent"]
+                children = self.store.children(parent)
+                return {"parent": parent, "path": path[::-1],
+                        "folders": sorted((it for it in children if it["kind"] == "folder"),
+                                          key=lambda it: it["title"].casefold()),
+                        "notes": [it for it in children if it["kind"] == "note"],
+                        "files": self._sorted_files(children)}
+
+        body = self._json_body()
+        if not isinstance(body, dict):
+            raise ValueError("body must be an object")
+        if parts[1] == "files":
+            return self._panel_file(parts[2], parts[3])
+        parent = body.get("parent") or None
+        if parent is not None and not isinstance(parent, str):
+            raise ValueError("bad parent")
+        with self.store.lock:
+            allowed = ("folder",) if parts[1] == "folders" else ("folder", "task", "event")
+            self.store.require_parent(parent, allowed)
+            if parts[1] == "folders":
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    raise ValueError("empty folder title")
+                return self.store.create(Store.normalize(
+                    {"kind": "folder", "title": title, "parent": parent}, "laptop"
+                ))
+        try:
+            picked = subprocess.run(["zenity", "--file-selection", "--title=Прикрепить файл"],
+                                    capture_output=True, text=True, timeout=600)
+            if picked.returncode == 1:
+                return {"cancelled": True}
+            if picked.returncode != 0 or not picked.stdout:
+                raise PanelError(502, "Не удалось открыть окно выбора файла")
+            path = Path(picked.stdout.removesuffix("\n"))
+            if not path.is_file():
+                raise PanelError(400, "Выберите обычный файл")
+            with path.open("rb") as source:
+                return self._save_file(path.name, parent, source)
+        except FileNotFoundError as exc:
+            raise PanelError(404, "Файл или zenity не найден") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise PanelError(408, "Время выбора файла истекло") from exc
+        except OSError as exc:
+            raise PanelError(500, "Не удалось сохранить выбранный файл") from exc
+
     @staticmethod
-    def _drop_content(item):
-        """A kind=file tombstone also removes the stored bytes."""
-        if item.get("kind") == "file" and item.get("deleted") and FILE_ID.match(item["id"]):
-            (DATA_DIR / "files" / item["id"]).unlink(missing_ok=True)
+    def _sorted_files(items):
+        return sorted((it for it in items if it["kind"] == "file"),
+                      key=lambda it: it["title"].casefold())
+
+    def _save_file(self, title, parent, source):
+        mime = mimetypes.guess_type(title)[0] or "application/octet-stream"
+        item = Store.normalize({"kind": "file", "title": title, "parent": parent}, "laptop")
+        directory = DATA_DIR / "files"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = directory / item["id"]
+        limit = MAX_FILE - FILE_CRYPTO_OVERHEAD if self.cloud else MAX_FILE
+        size = 0
+        try:
+            with tempfile.NamedTemporaryFile(dir=directory) as tmp:
+                while chunk := source.read(CHUNK):
+                    size += len(chunk)
+                    if size > limit:
+                        raise PanelError(413, "Файл слишком большой")
+                    tmp.write(chunk)
+                tmp.flush()
+                item["meta"] = Store._meta({"mime": mime, "size": size})
+                with self.store.lock:
+                    self.store.require_parent(parent, ("folder", "task", "event"))
+                    os.link(tmp.name, path)
+                    try:
+                        self.store.upsert(item, uploaded=0)
+                    except Exception:
+                        path.unlink(missing_ok=True)
+                        raise
+                    return self.store.get(item["id"])
+        except OSError as exc:
+            raise PanelError(500, "Не удалось сохранить файл") from exc
+
+    def _panel_file(self, file_id, action):
+        from urllib.error import HTTPError, URLError
+        from cryptography.exceptions import InvalidTag
+
+        if not FILE_ID.fullmatch(file_id):
+            raise ValueError("bad file id")
+        item = self.store.get(file_id)
+        if not item or item["deleted"] or item["kind"] != "file":
+            raise PanelError(404, "Файл не найден")
+        title = Path(item["title"]).name
+        ext = Path(title).suffix.lower().lstrip(".")
+        if title in ("", ".", "..") or "\x00" in title or len(title.encode("utf-8", "replace")) > 255:
+            title = file_id + ("." + ext if ext in CONVERT_EXTS else "")
+        if action == "pdf" and ext not in CONVERT_EXTS:
+            raise PanelError(400, "Формат не поддерживается для PDF")
+        path = DATA_DIR / "files" / file_id
+        if not path.is_file():
+            if self.cloud is None:
+                raise PanelError(404, "Содержимое файла не найдено")
+            try:
+                data = self.cloud.download_file(file_id)
+            except HTTPError as exc:
+                exc.close()
+                if exc.code == 404:
+                    raise PanelError(404, "Содержимое файла не найдено") from exc
+                raise PanelError(502, "Не удалось скачать файл") from exc
+            except (URLError, OSError, InvalidTag, ValueError) as exc:
+                raise PanelError(502, "Не удалось получить содержимое файла") from exc
+            try:
+                with self.store.lock:
+                    current = self.store.get(file_id)
+                    if not current or current["deleted"]:
+                        raise PanelError(404, "Файл удалён")
+                    if not path.is_file():
+                        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+                            tmp.write(data)
+                            tmp.flush()
+                            os.link(tmp.name, path)
+            except OSError as exc:
+                raise PanelError(500, "Не удалось сохранить скачанный файл") from exc
+        try:
+            if action == "open":
+                with self.store.lock:
+                    if not path.is_file():
+                        raise PanelError(404, "Файл удалён")
+                    named = DATA_DIR / "opened-files" / file_id / title
+                    named.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    if not named.is_symlink():
+                        named.symlink_to(path)
+                    subprocess.Popen(["xdg-open", str(named)], start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                return {"ok": True}
+            with path.open("rb") as source:
+                data = source.read(MAX_CONVERT + 1)
+            if len(data) > MAX_CONVERT:
+                raise PanelError(413, "Документ слишком большой для PDF")
+            pdf = convert_pdf(data, ext)
+            with self.store.lock:
+                current = self.store.get(file_id)
+                if not current or current["deleted"]:
+                    raise PanelError(404, "Файл удалён")
+                return self._save_file(Path(title).stem + ".pdf", current["parent"], io.BytesIO(pdf))
+        except OSError as exc:
+            raise PanelError(500, "Не удалось открыть файл") from exc
 
     def _file(self, method, file_id):
         if not FILE_ID.match(file_id):
@@ -532,7 +813,11 @@ class Handler(BaseHTTPRequestHandler):
                 if left:
                     self.close_connection = True
                     return self._send(400, {"error": "body shorter than Content-Length"})
-                os.replace(tmp, path)
+                with self.store.lock:
+                    item = self.store.get(file_id)
+                    if item and item["kind"] == "file" and item["deleted"]:
+                        return self._send(404, {"error": "not found"})
+                    os.replace(tmp, path)
             finally:
                 tmp.unlink(missing_ok=True)
             return self._send(200, {"ok": True, "size": length})
@@ -555,8 +840,7 @@ class Handler(BaseHTTPRequestHandler):
     def _convert(self, qs):
         if qs.get("to", [""])[0] != "pdf":
             return self._send(400, {"error": "only to=pdf"})
-        soffice = shutil.which("soffice") or shutil.which("libreoffice")
-        if not soffice:
+        if not (shutil.which("soffice") or shutil.which("libreoffice")):
             return self._send(501, {"error": "convert unavailable"})
         try:
             length = int(self.headers.get("Content-Length") or -1)
@@ -574,28 +858,8 @@ class Handler(BaseHTTPRequestHandler):
         data = self.rfile.read(length)
         if len(data) < length:
             return self._send(400, {"error": "body shorter than Content-Length"})
-        if not CONVERT_LOCK.acquire(timeout=30):
-            return self._send(503, {"error": "converter busy"})
         started = time.time()
-        tmp = tempfile.mkdtemp(dir="/dev/shm" if os.path.isdir("/dev/shm") else None, prefix="plannerconv-")
-        try:
-            src = os.path.join(tmp, "in." + ext)
-            with open(src, "wb") as f:
-                f.write(data)
-            del data
-            try:
-                subprocess.run([soffice, "--headless", "--norestore",
-                                "-env:UserInstallation=file://%s/profile" % tmp,
-                                "--convert-to", "pdf", "--outdir", tmp, src],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=90, check=True, env=dict(os.environ, HOME=tmp))
-                with open(os.path.join(tmp, "in.pdf"), "rb") as f:
-                    pdf = f.read()
-            except (subprocess.SubprocessError, OSError):
-                return self._send(502, {"error": "conversion failed"})
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-            CONVERT_LOCK.release()
+        pdf = convert_pdf(data, ext)
         print("convert: %d bytes in, %d s" % (length, time.time() - started), flush=True)
         self.send_response(200)
         self.send_header("Content-Type", "application/pdf")
@@ -739,6 +1003,45 @@ class CloudSync(threading.Thread):
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.load(r)
 
+    def _file_request(self, file_id, data=None):
+        import urllib.request
+        if not FILE_ID.fullmatch(file_id):
+            raise ValueError("bad file id")
+        req = urllib.request.Request(
+            "%s/api/files/%s" % (self.url, file_id), data=data,
+            method="PUT" if data is not None else "GET",
+            headers={"Content-Type": "application/octet-stream", "Authorization": "Bearer " + self.token},
+        )
+        return urllib.request.urlopen(req, timeout=60)
+
+    def download_file(self, file_id):
+        with self._file_request(file_id) as response:
+            encrypted = response.read(MAX_FILE + 1)
+        if not FILE_CRYPTO_OVERHEAD <= len(encrypted) <= MAX_FILE:
+            raise ValueError("invalid encrypted file size")
+        return self.crypto.decrypt_bytes(encrypted)
+
+    def _upload_files(self):
+        from urllib.error import HTTPError, URLError
+
+        failed = 0
+        for file_id in self.store.pending_files():
+            try:
+                with (DATA_DIR / "files" / file_id).open("rb") as source:
+                    data = source.read(MAX_FILE - FILE_CRYPTO_OVERHEAD + 1)
+                if len(data) > MAX_FILE - FILE_CRYPTO_OVERHEAD:
+                    raise ValueError("file too large for encrypted upload")
+                with self._file_request(file_id, self.crypto.encrypt_bytes(data)):
+                    pass
+                self.store.mark_uploaded(file_id)
+            except HTTPError as exc:
+                exc.close()
+                failed += 1
+            except (URLError, OSError, ValueError):
+                failed += 1
+        if failed:
+            raise OSError("attachment upload pending: %d" % failed)
+
     def _to_wire(self, item):
         blob = self.crypto.encrypt({f: item[f] for f in BLOB_FIELDS})
         return {"id": item["id"], "kind": item["kind"], "updated_at": item["updated_at"],
@@ -767,10 +1070,17 @@ class CloudSync(threading.Thread):
         if new_seq is not None and new_seq != seq:
             self.cfg["cloud"]["seq"] = new_seq
             save_config(self.cfg)
+        self._upload_files()
         return len(dirty), len(pulled)
 
     def sync_now(self):
         """One immediate round for the panel button; the error text never carries URL or token."""
+        result = self._sync_now()
+        if not result["ok"]:
+            print("panel sync failed: %s" % result["error"], file=sys.stderr, flush=True)
+        return result
+
+    def _sync_now(self):
         import urllib.error
         if not self.lock.acquire(timeout=20):
             return {"ok": False, "error": "busy"}
