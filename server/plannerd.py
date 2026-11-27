@@ -67,7 +67,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # quickparse.py next to the real file
 import quickparse  # noqa: E402
@@ -80,6 +80,11 @@ DEFAULT_LOCAL_PORT = 47211
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "planner"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "planner"
 KINDS = ("event", "task", "note", "file", "folder")
+INBOX_ID = "inbox"
+INBOX_TITLE = "Входящие"
+PREFETCH_MAX = 20 * 1024 * 1024
+WAIT_DEFAULT, WAIT_MAX = 25, 50
+WAIT_BACKOFF = (5, 10, 20, 40, 60)
 PANEL_KINDS = ("event", "task", "note")  # what /api/items shows when no kind is asked for
 MAX_FILE = 100 * 1024 * 1024
 MAX_CONVERT = 30 * 1024 * 1024
@@ -191,6 +196,20 @@ class Store:
                 self.db.execute("ALTER TABLE items ADD COLUMN %s %s" % (col, decl))
         self.db.commit()
         self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)  # notified after every write (GET /api/wait)
+
+    def wait_for_change(self, since, timeout):
+        """Block until the sequence number passes `since` or `timeout` s elapse. -> (seq, changed)"""
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while True:
+                seq = self.current_seq()
+                if seq > since:
+                    return seq, True
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return seq, False
+                self.cond.wait(left)
 
     def _next_seq(self):
         row = self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM items").fetchone()
@@ -287,6 +306,7 @@ class Store:
             )
             self.db.commit()
             self._drop_content(item)
+            self.cond.notify_all()
             return True
 
     @staticmethod
@@ -295,6 +315,7 @@ class Store:
             directory = DATA_DIR / "files"
             (directory / item["id"]).unlink(missing_ok=True)
             shutil.rmtree(DATA_DIR / "opened-files" / item["id"], ignore_errors=True)
+            shutil.rmtree(DATA_DIR / "preview-cache" / item["id"], ignore_errors=True)
 
     def pending_files(self):
         with self.lock:
@@ -316,6 +337,8 @@ class Store:
     def require_parent(self, parent, kinds):
         if parent is None:
             return
+        if parent == INBOX_ID and "folder" in kinds:
+            ensure_inbox(self)
         item = self.get(parent)
         if not item or item["deleted"] or item["kind"] not in kinds:
             raise PanelError(404, "Папка или запись не найдена")
@@ -345,6 +368,7 @@ class Store:
                     seq += 1
             for item in seen.values():
                 self._drop_content(dict(item, deleted=True))
+            self.cond.notify_all()
             return len(seen)
 
     def dirty(self):
@@ -444,10 +468,120 @@ class Store:
             return [self._row(r) for r in rows]
 
 
+def ensure_inbox(store):
+    """The shared "Входящие" folder (fixed id, so devices never duplicate it). Returns it."""
+    with store.lock:
+        cur = store.get(INBOX_ID)
+        if cur and not cur["deleted"]:
+            return cur
+        item = Store.normalize({"id": INBOX_ID, "kind": "folder", "title": INBOX_TITLE,
+                                "updated_at": max(now_ms(), cur["updated_at"] + 1 if cur else 0)}, "laptop")
+        store.upsert(item)
+        return store.get(INBOX_ID)
+
+
+def download_dir():
+    """Where "Сохранить в Загрузки" puts files (tests override this)."""
+    home = Path.home()
+    try:
+        out = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+        if out and Path(out) != home and Path(out).is_dir():
+            return Path(out)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for name in ("Загрузки", "Downloads"):
+        if (home / name).is_dir():
+            return home / name
+    path = home / "Downloads"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def copy_unique(directory, name, source):
+    """Write `source` (file object) as directory/name; on a clash use "name (2).ext", "(3)"..."""
+    stem, ext = os.path.splitext(name)
+    n = 1
+    while True:
+        target = directory / (name if n == 1 else "%s (%d)%s" % (stem, n, ext))
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            n += 1
+            continue
+        with os.fdopen(fd, "wb") as out:
+            shutil.copyfileobj(source, out, CHUNK)
+        return target
+
+
+def safe_name(title, fallback):
+    name = str(title or "").replace("/", "_").replace("\x00", "").strip()[:120].strip()
+    return fallback if not name or set(name) == {"."} else name
+
+
+def desktop_notify(title, body):
+    """notify-send for new incoming files (tests replace this)."""
+    try:
+        subprocess.run(["notify-send", "-a", "Planner", title, body], check=False, timeout=10,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+class RawReply:
+    """Binary reply of a panel endpoint (image bytes), sent as-is by _send."""
+    def __init__(self, ctype, data):
+        self.ctype = ctype
+        self.data = data
+
+
+RAW_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+             "webp": "image/webp", "bmp": "image/bmp"}
+MAX_RAW = 30 * 1024 * 1024
+
+
 class PanelError(ValueError):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+def pdf_pages(path):
+    if not shutil.which("pdfinfo"):
+        raise PanelError(501, "pdfinfo не установлен")
+    try:
+        out = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True, timeout=30,
+                             stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as exc:
+        raise PanelError(504, "pdfinfo: время вышло") from exc
+    for line in out.stdout.splitlines():
+        if line.startswith("Pages:"):
+            return int(line.split()[1])
+    raise PanelError(422, "Не удалось прочитать PDF")
+
+
+def pdf_page(file_id, path, n, width):
+    """PNG of page n, cached in DATA_DIR/preview-cache/<id>/<n>-<width>.png."""
+    if not shutil.which("pdftoppm"):
+        raise PanelError(501, "pdftoppm не установлен")
+    cache = DATA_DIR / "preview-cache" / file_id
+    target = cache / ("%d-%d.png" % (n, width))
+    if target.is_file():
+        return target.read_bytes()
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        try:
+            subprocess.run(["pdftoppm", "-png", "-f", str(n), "-l", str(n), "-scale-to-x", str(width),
+                            "-scale-to-y", "-1", str(path), tmp + "/p"], capture_output=True,
+                           timeout=30, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as exc:
+            raise PanelError(504, "Страница рендерится слишком долго") from exc
+        made = sorted(Path(tmp).glob("p-*.png"))
+        if not made:
+            raise PanelError(404, "Нет такой страницы")
+        data = made[0].read_bytes()
+        os.replace(made[0], target)
+    return data
 
 
 def convert_pdf(data, ext):
@@ -490,6 +624,15 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
     def _send(self, code, payload):
+        if isinstance(payload, RawReply):
+            self.send_response(code)
+            self.send_header("Content-Type", payload.ctype)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(payload.data)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload.data)
+            return
         body = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -517,6 +660,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"name": self.config["name"], "version": VERSION})
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
+        if method == "GET" and parts == ["api", "wait"]:
+            # Long poll. This thread does no socket I/O while it waits, so Handler.timeout
+            # (an idle recv/send timeout, 60 s) cannot cut a wait of at most 50 s short.
+            try:
+                qs = parse_qs(url.query)
+                since = int(qs.get("since", [""])[0])
+                timeout = max(1, min(int(qs.get("timeout", [WAIT_DEFAULT])[0]), WAIT_MAX))
+                if since < 0:
+                    raise ValueError
+            except ValueError:
+                return self._send(400, {"error": "since and timeout must be integers"})
+            seq, changed = self.store.wait_for_change(since, timeout)
+            return self._send(200, {"seq": seq, "changed": changed})
         if method == "POST" and parts == ["api", "cloud", "sync"]:
             # Panel button: plain loopback HTTP only (not the TLS port, not the server mode).
             if (self.client_address[0] not in ("127.0.0.1", "::1") or not self.trust_loopback
@@ -529,9 +685,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             panel_endpoint = (
                 (method == "GET" and parts in (["api", "tree"], ["api", "attachments"]))
-                or (method == "POST" and parts in (["api", "folders"], ["api", "pick"]))
+                or (method == "POST" and parts in (["api", "folders"], ["api", "pick"], ["api", "import"]))
                 or (method == "POST" and len(parts) == 4 and parts[:2] == ["api", "files"]
-                    and parts[3] in ("open", "pdf"))
+                    and parts[3] in ("open", "pdf", "save"))
+                or (method == "GET" and len(parts) == 4 and parts[:2] == ["api", "files"]
+                    and parts[3] in ("pdfinfo", "page", "raw"))
+                or (method == "POST" and len(parts) == 4 and parts[:2] == ["api", "notes"]
+                    and parts[3] == "save")
             )
             if panel_endpoint:
                 if (self.require_blob or not self.trust_loopback
@@ -618,6 +778,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def _panel(self, method, parts, qs):
+        if method == "GET" and parts[1] == "files":
+            return self._panel_file(parts[2], parts[3], qs)
         if method == "GET":
             with self.store.lock:
                 if parts[1] == "attachments":
@@ -638,8 +800,10 @@ class Handler(BaseHTTPRequestHandler):
                 children = self.store.children(parent)
                 return {"parent": parent, "path": path[::-1],
                         "folders": sorted((it for it in children if it["kind"] == "folder"),
-                                          key=lambda it: it["title"].casefold()),
-                        "notes": [it for it in children if it["kind"] == "note"],
+                                          key=lambda it: (it["id"] != INBOX_ID, it["title"].casefold())),
+                        "notes": [dict(it, name=self._note_name(it),
+                                       size=len((it["body"] or "").encode("utf-8")))
+                                  for it in children if it["kind"] == "note"],
                         "files": self._sorted_files(children)}
 
         body = self._json_body()
@@ -647,6 +811,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("body must be an object")
         if parts[1] == "files":
             return self._panel_file(parts[2], parts[3])
+        if parts[1] == "notes":
+            return self._panel_note_save(parts[2])
         parent = body.get("parent") or None
         if parent is not None and not isinstance(parent, str):
             raise ValueError("bad parent")
@@ -660,6 +826,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self.store.create(Store.normalize(
                     {"kind": "folder", "title": title, "parent": parent}, "laptop"
                 ))
+        if parts[1] == "import":
+            paths = body.get("paths")
+            if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+                raise ValueError("paths must be a non-empty list of strings")
+            results = []
+            for raw in paths:
+                try:
+                    if raw.startswith("file:"):
+                        raw = unquote(urlsplit(raw).path)
+                    path = Path(raw)
+                    if not path.is_file():
+                        raise PanelError(400, "Не обычный файл")
+                    with path.open("rb") as source:
+                        item = self._save_file(path.name, parent, source)
+                    results.append({"path": raw, "ok": True, "item": item})
+                except PanelError as exc:
+                    results.append({"path": raw, "ok": False, "status": exc.status, "error": str(exc)})
+                except OSError:
+                    results.append({"path": raw, "ok": False, "status": 500,
+                                    "error": "Не удалось прочитать файл"})
+            return {"results": results}
         try:
             picked = subprocess.run(["zenity", "--file-selection", "--title=Прикрепить файл"],
                                     capture_output=True, text=True, timeout=600)
@@ -678,6 +865,24 @@ class Handler(BaseHTTPRequestHandler):
             raise PanelError(408, "Время выбора файла истекло") from exc
         except OSError as exc:
             raise PanelError(500, "Не удалось сохранить выбранный файл") from exc
+
+    @staticmethod
+    def _note_name(note):
+        return (note["title"] or "").strip() + ".md" if (note["title"] or "").strip() else "Без названия.md"
+
+    def _panel_note_save(self, note_id):
+        if not FILE_ID.fullmatch(note_id):
+            raise ValueError("bad note id")
+        note = self.store.get(note_id)
+        if not note or note["deleted"] or note["kind"] != "note":
+            raise PanelError(404, "Заметка не найдена")
+        name = safe_name(note["title"], "Без названия") + ".md"
+        text = "# %s\n\n%s" % (note["title"] or "", note["body"] or "")
+        try:
+            target = copy_unique(download_dir(), name, io.BytesIO(text.encode("utf-8")))
+        except OSError as exc:
+            raise PanelError(500, "Не удалось сохранить заметку") from exc
+        return {"ok": True, "path": str(target)}
 
     @staticmethod
     def _sorted_files(items):
@@ -713,7 +918,19 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             raise PanelError(500, "Не удалось сохранить файл") from exc
 
-    def _panel_file(self, file_id, action):
+    def _cloud_pdf(self, data, ext):
+        from urllib.error import HTTPError, URLError
+        try:
+            return self.cloud.convert_pdf(data, ext)
+        except HTTPError as exc:
+            exc.close()
+            if exc.code == 501:
+                raise PanelError(501, "Перевод в PDF недоступен на сервере") from exc
+            raise PanelError(502, "Облако вернуло ошибку %d" % exc.code) from exc
+        except (URLError, OSError) as exc:  # includes timeouts
+            raise PanelError(502, "Облако недоступно") from exc
+
+    def _panel_file(self, file_id, action, qs=None):
         from urllib.error import HTTPError, URLError
         from cryptography.exceptions import InvalidTag
 
@@ -728,6 +945,10 @@ class Handler(BaseHTTPRequestHandler):
             title = file_id + ("." + ext if ext in CONVERT_EXTS else "")
         if action == "pdf" and ext not in CONVERT_EXTS:
             raise PanelError(400, "Формат не поддерживается для PDF")
+        if action in ("pdfinfo", "page") and ext != "pdf":
+            raise PanelError(400, "Это не PDF")
+        if action == "raw" and ext not in RAW_TYPES:
+            raise PanelError(400, "Предпросмотр только для изображений")
         path = DATA_DIR / "files" / file_id
         if not path.is_file():
             if self.cloud is None:
@@ -755,6 +976,25 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise PanelError(500, "Не удалось сохранить скачанный файл") from exc
         try:
+            if action == "raw":
+                if path.stat().st_size > MAX_RAW:
+                    raise PanelError(413, "Изображение слишком большое")
+                return RawReply(RAW_TYPES[ext], path.read_bytes())
+            if action == "pdfinfo":
+                return {"pages": pdf_pages(path)}
+            if action == "page":
+                try:
+                    n = int(qs.get("n", ["1"])[0])
+                    w = int(qs.get("w", ["900"])[0])
+                except ValueError:
+                    raise ValueError("n and w must be integers")
+                if n < 1:
+                    raise ValueError("n must be >= 1")
+                return RawReply("image/png", pdf_page(file_id, path, n, max(200, min(2000, w))))
+            if action == "save":
+                with path.open("rb") as source:
+                    target = copy_unique(download_dir(), safe_name(title, file_id), source)
+                return {"ok": True, "path": str(target)}
             if action == "open":
                 with self.store.lock:
                     if not path.is_file():
@@ -771,7 +1011,10 @@ class Handler(BaseHTTPRequestHandler):
                 data = source.read(MAX_CONVERT + 1)
             if len(data) > MAX_CONVERT:
                 raise PanelError(413, "Документ слишком большой для PDF")
-            pdf = convert_pdf(data, ext)
+            if self.cloud is not None:
+                pdf = self._cloud_pdf(data, ext)
+            else:
+                pdf = convert_pdf(data, ext)
             with self.store.lock:
                 current = self.store.get(file_id)
                 if not current or current["deleted"]:
@@ -877,7 +1120,11 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("GET")
 
     def do_POST(self):
+        before = self.store.current_seq()
         self._dispatch("POST")
+        # a local write: let CloudSync push it now instead of on the next poll
+        if self.cloud is not None and self.store.current_seq() != before:
+            self.cloud.wake.set()
 
 
 def quick_add(store, text, default_date=None):
@@ -992,6 +1239,13 @@ class CloudSync(threading.Thread):
         self.device = cloud.get("device") or "desktop"
         self.stop_event = threading.Event()
         self.lock = threading.Lock()  # one round at a time (background loop vs. panel button)
+        self.wake = threading.Event()  # set by local writes and by the long-poll thread
+        self.round_done = threading.Event()
+        self.fail_delay = 0
+        self._first_round_done = False  # the first sync after start never notifies
+        self._incoming = {}  # file id -> {"notify": bool, "tries": int}, filled under self._incoming_lock
+        self._incoming_lock = threading.Lock()
+        self.wait_timeout = WAIT_DEFAULT
 
     def _post(self, path, body):
         import urllib.request
@@ -1014,8 +1268,21 @@ class CloudSync(threading.Thread):
         )
         return urllib.request.urlopen(req, timeout=60)
 
-    def download_file(self, file_id):
+    def convert_pdf(self, data, ext):
+        """Plain document bytes -> the cloud's /api/convert (same as the phone). Only the
+        extension is sent as the file name."""
+        import urllib.request
+        req = urllib.request.Request(
+            "%s/api/convert?to=pdf" % self.url, data=data, method="POST",
+            headers={"Content-Type": "application/octet-stream", "X-Filename": "document." + ext,
+                     "Authorization": "Bearer " + self.token})
+        with urllib.request.urlopen(req, timeout=150) as response:
+            return response.read(MAX_FILE + 1)[:MAX_FILE]
+
+    def download_file(self, file_id, limit=None):
         with self._file_request(file_id) as response:
+            if limit is not None and int(response.headers.get("Content-Length") or 0) > limit + FILE_CRYPTO_OVERHEAD:
+                raise ValueError("file too large to prefetch")
             encrypted = response.read(MAX_FILE + 1)
         if not FILE_CRYPTO_OVERHEAD <= len(encrypted) <= MAX_FILE:
             raise ValueError("invalid encrypted file size")
@@ -1064,8 +1331,18 @@ class CloudSync(threading.Thread):
         if dirty:
             self.store.mark_clean(dirty)
         pulled = resp.get("changes") or []
+        fresh = []
         for w in pulled:
-            self.store.upsert(Store.normalize(self._from_wire(w), "desktop"), dirty=False)
+            item = Store.normalize(self._from_wire(w), "desktop")
+            before = self.store.get(item["id"])
+            if self.store.upsert(item, dirty=False) and not before and not item["deleted"] \
+                    and item["kind"] == "file" and item["device"] not in ("laptop", "desktop"):
+                fresh.append(item["id"])
+        if fresh:
+            with self._incoming_lock:
+                for file_id in fresh:
+                    self._incoming[file_id] = {"notify": self._first_round_done, "tries": 0}
+        self._first_round_done = True
         new_seq = resp.get("seq")
         if new_seq is not None and new_seq != seq:
             self.cfg["cloud"]["seq"] = new_seq
@@ -1076,6 +1353,8 @@ class CloudSync(threading.Thread):
     def sync_now(self):
         """One immediate round for the panel button; the error text never carries URL or token."""
         result = self._sync_now()
+        if result["ok"] and self._incoming:
+            self.wake.set()  # the loop thread prefetches/notifies, not the panel request
         if not result["ok"]:
             print("panel sync failed: %s" % result["error"], file=sys.stderr, flush=True)
         return result
@@ -1096,14 +1375,111 @@ class CloudSync(threading.Thread):
         finally:
             self.lock.release()
 
-    def run(self):
+    def _in_cloud_folder(self, item):
+        """True for inbox / "Облако" files, false for attachments of a task or event."""
+        seen = set()
+        parent = item["parent"]
+        while parent is not None and parent != INBOX_ID:
+            if parent in seen:
+                return False
+            seen.add(parent)
+            node = self.store.get(parent)
+            if not node or node["deleted"] or node["kind"] != "folder":
+                return False
+            parent = node["parent"]
+        return True
+
+    def _process_incoming(self):
+        """Prefetch small new files and notify. Runs outside self.lock (downloads can be slow).
+        Content that is not in the cloud yet (the phone uploads after syncing the record)
+        is retried on the next rounds. Returns True while something is left to retry."""
+        with self._incoming_lock:
+            todo = dict(self._incoming)
+        names = []
+        for file_id, state in todo.items():
+            item = self.store.get(file_id)
+            done = True
+            if item and not item["deleted"] and self._in_cloud_folder(item):
+                path = DATA_DIR / "files" / file_id
+                size = (json.loads(item["meta"]) if item["meta"] else {}).get("size") or 0
+                if not path.is_file() and size <= PREFETCH_MAX:
+                    try:
+                        data = self.download_file(file_id, PREFETCH_MAX)
+                        with self.store.lock:
+                            cur = self.store.get(file_id)
+                            if cur and not cur["deleted"] and not path.is_file():
+                                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                                with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+                                    tmp.write(data)
+                                    tmp.flush()
+                                    os.link(tmp.name, path)
+                    except Exception:
+                        state["tries"] += 1
+                        done = state["tries"] >= 8
+                if state["notify"] and not state.get("told"):
+                    state["told"] = True
+                    names.append(item["title"])
+            with self._incoming_lock:
+                if done:
+                    self._incoming.pop(file_id, None)
+                elif file_id in self._incoming:
+                    self._incoming[file_id].update(state)
+        if names:
+            if len(names) == 1:
+                desktop_notify("Planner: новый файл", names[0])
+            else:
+                desktop_notify("Planner: новые файлы", "%d новых файлов" % len(names))
+        with self._incoming_lock:
+            return bool(self._incoming)
+
+    def _poll_loop(self):
+        """Long-poll the cloud's /api/wait in its own thread (never under self.lock, so the
+        panel button and the sync loop stay free) and wake the sync loop on a change."""
+        import urllib.request
+        failures = 0
         while not self.stop_event.is_set():
+            since = int(self.cfg["cloud"].get("seq", 0))
+            req = urllib.request.Request(
+                "%s/api/wait?since=%d&timeout=%d" % (self.url, since, self.wait_timeout),
+                headers={"Authorization": "Bearer " + self.token})
+            try:
+                with urllib.request.urlopen(req, timeout=self.wait_timeout + 15) as r:
+                    answer = json.load(r)
+                failures = 0
+            except Exception:
+                self.stop_event.wait(WAIT_BACKOFF[min(failures, len(WAIT_BACKOFF) - 1)])
+                failures += 1
+                continue
+            if answer.get("changed"):
+                self.round_done.clear()
+                self.wake.set()
+                self.round_done.wait(30)  # don't re-poll with a stale seq
+                if self.fail_delay:
+                    self.stop_event.wait(self.fail_delay)
+
+    def run(self):
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+        failures = 0
+        while not self.stop_event.is_set():
+            self.wake.clear()
             try:
                 with self.lock:
                     self._sync_once()
+                failures = self.fail_delay = 0
             except Exception as exc:
                 print("cloud sync error: %s" % exc, file=sys.stderr, flush=True)
-            self.stop_event.wait(self.interval)
+                self.fail_delay = WAIT_BACKOFF[min(failures, len(WAIT_BACKOFF) - 1)]
+                failures += 1
+            self.round_done.set()
+            try:
+                retry = self._process_incoming()
+            except Exception as exc:
+                print("cloud prefetch error: %s" % type(exc).__name__, file=sys.stderr, flush=True)
+                retry = False
+            if self.fail_delay:
+                self.stop_event.wait(self.fail_delay)  # backoff; not cut short by local writes
+            else:
+                self.wake.wait(3 if retry else self.interval)
 
 
 def lan_addresses():

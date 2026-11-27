@@ -42,8 +42,48 @@ class Reminders {
       settings: const InitializationSettings(
         android: AndroidInitializationSettings('ic_notification'),
       ),
+      onDidReceiveNotificationResponse: (r) => _tapped(r.payload),
     );
     _ready = true;
+  }
+
+  /// Folder id to show in the Cloud tab after a "new file" notification was tapped
+  /// ('' = the Cloud root). The home screen listens to it.
+  static final openCloud = ValueNotifier<String?>(null);
+
+  static void _tapped(String? payload) {
+    if (payload != null && payload.startsWith('cloud:')) openCloud.value = payload.substring(6);
+  }
+
+  /// Handles a tap that launched the app from the "new file" notification.
+  static Future<void> checkLaunch() async {
+    await init();
+    final d = await _plugin.getNotificationAppLaunchDetails();
+    if (d?.didNotificationLaunchApp == true) _tapped(d!.notificationResponse?.payload);
+  }
+
+  /// One quiet notification for files that arrived from another device.
+  static Future<void> notifyNewFiles(List<String> names, String folderId) async {
+    await init();
+    await _plugin.show(
+      id: 900001,
+      title: 'Planner: новый файл',
+      body: names.length == 1
+          ? names.first
+          : '${names.length} ${_plural(names.length, 'новый файл', 'новых файла', 'новых файлов')}',
+      notificationDetails: const NotificationDetails(
+        android: AndroidNotificationDetails(
+          'files',
+          'Новые файлы',
+          channelDescription: 'Файлы, пришедшие с другого устройства',
+          importance: Importance.defaultImportance,
+          playSound: false,
+          icon: 'ic_notification',
+          color: Color(0xFFFFB5A0),
+        ),
+      ),
+      payload: 'cloud:$folderId',
+    );
   }
 
   /// Asks for the Android 13+ notification permission (foreground only).

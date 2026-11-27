@@ -9,11 +9,13 @@ import 'package:http/io_client.dart';
 import 'package:nsd/nsd.dart' as nsd;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'arrivals.dart';
 import 'crypto.dart';
 import 'db.dart';
 import 'files.dart';
 import 'models.dart';
 import 'reminders.dart';
+import 'wait_loop.dart';
 
 class PairInfo {
   PairInfo({
@@ -95,6 +97,17 @@ class SyncService extends ChangeNotifier {
   Timer? _debounce;
   Future<void>? _running;
 
+  /// Long-poll on /api/wait while the app is on screen: a change on the server syncs at once.
+  late final WaitLoop _waitLoop = WaitLoop(
+    fetch: (since) async {
+      final url = await endpoint('wait?since=$since&timeout=25');
+      if (url == null) return null;
+      return client.get(url, headers: authHeader).timeout(const Duration(seconds: 40));
+    },
+    onChanged: syncNow,
+    getSeq: () => seq,
+  );
+
   bool get isCloud => pair?.isCloud ?? false;
 
   /// Non-null only for a cloud pairing - the key that decrypts/encrypts everything
@@ -108,6 +121,7 @@ class SyncService extends ChangeNotifier {
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
+    await loadDeviceTag(prefs);
     final raw = prefs.getString('pair');
     pair = raw == null ? null : PairInfo.fromQr(raw);
     _cryptoCache = null;
@@ -136,6 +150,7 @@ class SyncService extends ChangeNotifier {
     seq = 0;
     state = SyncState.idle;
     notifyListeners();
+    if (_timer != null) _waitLoop.start();
     await syncNow();
   }
 
@@ -144,6 +159,7 @@ class SyncService extends ChangeNotifier {
     await prefs.remove('pair');
     await prefs.remove('host');
     pair = null;
+    _waitLoop.stop();
     _client = null;
     _cryptoCache = null;
     host = null;
@@ -156,11 +172,13 @@ class SyncService extends ChangeNotifier {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 30), (_) => syncNow());
     syncNow();
+    if (pair != null) _waitLoop.start();
   }
 
   void stopPeriodic() {
     _timer?.cancel();
     _timer = null;
+    _waitLoop.stop();
   }
 
   void _onLocalChange() {
@@ -279,15 +297,21 @@ class SyncService extends ChangeNotifier {
       }
 
       final dirty = await LocalDb.instance.dirty();
-      var body = await _post(h, seq, dirty);
+      var since = seq;
+      var body = await _post(h, since, dirty);
       // Server database was recreated: its counter is behind ours, pull everything.
       if ((body['seq'] as num).toInt() < seq) {
+        since = 0;
         body = await _post(h, 0, const []);
       }
       final changes = await Future.wait(
         (body['changes'] as List).map((e) => Item.fromWire(e as Map<String, dynamic>, _crypto)),
       );
       await LocalDb.instance.markClean(dirty);
+      // Files that arrived from another device (never for the very first full pull after pairing).
+      final fresh = since == 0
+          ? const <Item>[]
+          : await selectNewFiles(changes, device: kDevice, lookup: LocalDb.instance.get);
       // Applying remote changes notifies listeners; don't let that trigger another sync.
       LocalDb.instance.removeListener(_onLocalChange);
       try {
@@ -303,6 +327,7 @@ class SyncService extends ChangeNotifier {
       await prefs.setInt('lastSync', lastSync!.millisecondsSinceEpoch);
       state = SyncState.ok;
       error = null;
+      unawaited(handleArrivals(fresh));
       await Reminders.reschedule();
       unawaited(FileService.instance.uploadPending());
     } on _AuthError {

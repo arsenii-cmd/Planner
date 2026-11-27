@@ -82,6 +82,9 @@ Future<void> _convert(BuildContext context, Item f) async {
   }
 }
 
+/// «PDF» action for the Cloud menu.
+Future<void> convertFileItem(BuildContext context, Item f) => _convert(context, f);
+
 Future<void> deleteFileItem(Item f) async {
   await LocalDb.instance.remove(f);
   await FileService.instance.dropLocal(f);

@@ -63,6 +63,7 @@ class FileService {
   static final FileService instance = FileService._();
 
   bool _uploading = false;
+  bool _again = false;
 
   Future<Directory> _dirFor(String id) async {
     final base = await getApplicationSupportDirectory();
@@ -85,6 +86,7 @@ class FileService {
     await f.writeAsBytes(bytes, flush: true);
     item.localPath = f.path;
     await LocalDb.instance.save(item);
+    unawaited(uploadPending()); // right away, not at the next sync
     return item;
   }
 
@@ -96,7 +98,11 @@ class FileService {
 
   /// Uploads files that only exist locally so far. Failures are silent: retried on the next sync.
   Future<void> uploadPending() async {
-    if (_uploading || SyncService.instance.pair == null) return;
+    if (SyncService.instance.pair == null) return;
+    if (_uploading) {
+      _again = true; // something was added while uploading: go round once more
+      return;
+    }
     _uploading = true;
     try {
       for (final it in await LocalDb.instance.pendingUploads()) {
@@ -110,6 +116,10 @@ class FileService {
       }
     } finally {
       _uploading = false;
+    }
+    if (_again) {
+      _again = false;
+      await uploadPending();
     }
   }
 

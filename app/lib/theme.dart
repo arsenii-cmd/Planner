@@ -22,6 +22,9 @@ abstract final class P {
 const kFont = 'AdwaitaMono';
 const kRadius = 14.0;
 
+/// Width (dp) from which the app uses the tablet layout.
+const kTabletWidth = 840.0;
+
 ThemeData buildTheme() {
   final scheme = ColorScheme.fromSeed(seedColor: P.accent, brightness: Brightness.dark).copyWith(
     primary: P.accent,

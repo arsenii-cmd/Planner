@@ -18,6 +18,7 @@ void callbackDispatcher() {
     WidgetsFlutterBinding.ensureInitialized();
     DartPluginRegistrant.ensureInitialized();
     try {
+      await loadDeviceTag();
       await LocalDb.instance.carryOverTasks(dateKey(DateTime.now()));
       await SyncService.instance.load();
       await SyncService.instance.syncNow();

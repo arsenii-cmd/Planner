@@ -1,0 +1,12 @@
+#!/bin/sh
+# Open (or focus) the "Planner — Облако" file-manager window.
+HERE=$(dirname "$(readlink -f "$0")")
+QML="$HERE/../desktop/cloud/shell.qml"
+TITLE="Planner — Облако"
+addr=$(hyprctl clients -j 2>/dev/null | jq -r --arg t "$TITLE" '[.[] | select(.title == $t)][0].address // empty' 2>/dev/null)
+if [ -n "$addr" ]; then
+    hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })" >/dev/null 2>&1 \
+        || hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1
+    exit 0
+fi
+setsid -f quickshell -p "$QML" >/dev/null 2>&1 </dev/null

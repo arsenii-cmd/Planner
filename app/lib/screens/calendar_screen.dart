@@ -147,15 +147,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
     final now = DateTime.now();
     final isThisMonth = _focused.year == now.year && _focused.month == now.month;
 
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      floatingActionButton: FloatingActionButton(
-        onPressed: _add,
-        child: const Icon(Icons.add_rounded, size: 30),
-      ),
-      body: CustomScrollView(slivers: [
-        SliverToBoxAdapter(
-          child: Padding(
+    // Tablet: calendar and the selected day's list side by side.
+    final wide = MediaQuery.sizeOf(context).width >= kTabletWidth;
+    final card = Padding(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
             child: Card(
               child: Padding(
@@ -234,10 +228,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 ]),
               ),
             ),
-          ),
-        ),
-        SliverToBoxAdapter(
-          child: AnimatedSwitcher(
+          );
+    final panel = AnimatedSwitcher(
             duration: const Duration(milliseconds: 280),
             switchInCurve: Curves.easeOutCubic,
             transitionBuilder: (child, anim) => FadeTransition(
@@ -255,10 +247,27 @@ class _CalendarScreenState extends State<CalendarScreen> {
               tasks: tasks,
               onDelete: _deleteWithUndo,
             ),
-          ),
-        ),
-        const SliverToBoxAdapter(child: SizedBox(height: 96)),
-      ]),
+          );
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      floatingActionButton: FloatingActionButton(
+        onPressed: _add,
+        child: const Icon(Icons.add_rounded, size: 30),
+      ),
+      body: wide
+          ? Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(flex: 5, child: SingleChildScrollView(child: card)),
+              Expanded(
+                flex: 4,
+                child: SingleChildScrollView(padding: const EdgeInsets.only(bottom: 96), child: panel),
+              ),
+            ])
+          : CustomScrollView(slivers: [
+              SliverToBoxAdapter(child: card),
+              SliverToBoxAdapter(child: panel),
+              const SliverToBoxAdapter(child: SizedBox(height: 96)),
+            ]),
     );
   }
 }

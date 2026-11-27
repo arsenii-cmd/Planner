@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:intl/intl.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import 'crypto.dart';
@@ -11,7 +13,24 @@ const _kBlobFields = ['title', 'body', 'date', 'start_time', 'end_time', 'done',
 
 /// Device id sent to the laptop. Conflicts are resolved by (updatedAt, device),
 /// so it must match what the server compares against.
-const kDevice = 'phone';
+String kDevice = 'phone';
+
+/// Loads (or creates once) this install's device tag, "android-" + 8 hex chars, kept in
+/// SharedPreferences across updates. Only exact equality with it means "own". Items stamped
+/// with the old constant 'phone' therefore count as coming from another device.
+Future<String> loadDeviceTag([SharedPreferences? prefs]) async {
+  prefs ??= await SharedPreferences.getInstance();
+  var tag = prefs.getString('deviceTag');
+  if (tag == null || !RegExp(r'^android-[0-9a-f]{8}$').hasMatch(tag)) {
+    final r = Random.secure();
+    tag = 'android-${List.generate(8, (_) => r.nextInt(16).toRadixString(16)).join()}';
+    await prefs.setString('deviceTag', tag);
+  }
+  return kDevice = tag;
+}
+
+/// True when [device] is this install's own tag.
+bool isOwnDevice(String device) => device == kDevice;
 
 enum ItemKind { event, task, note, file, folder }
 
@@ -42,9 +61,10 @@ class Item {
     this.uploaded = true,
     int? updatedAt,
     this.deleted = false,
-    this.device = kDevice,
+    String? device,
   })  : id = id ?? const Uuid().v4(),
-        updatedAt = updatedAt ?? DateTime.now().millisecondsSinceEpoch;
+        updatedAt = updatedAt ?? DateTime.now().millisecondsSinceEpoch,
+        device = device ?? kDevice;
 
   final String id;
   final ItemKind kind;
