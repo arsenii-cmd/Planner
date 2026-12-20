@@ -42,6 +42,9 @@ const sceneKinds = <String, double>{
   'large_sheet': 0.90,
   'low_light': 0.85,
   'blur': 0.88,
+  'dense_table': 0.90, // printed table + dense handwriting (real school worksheet)
+  'phone_shadow': 0.87, // dense page with the phone's soft shadow lying across it
+  'speckle_floor': 0.88, // dense page half over a speckled carpet
   'no_page': 0, // negative: no document in the frame
 };
 
@@ -75,6 +78,28 @@ SyntheticScene buildScene(String kind, int seed) {
       _vignette(bg, rnd, 0.2);
     default:
       bg = _wood(w, h, rnd);
+  }
+  if (kind == 'speckle_floor') {
+    bg.dispose();
+    bg = _solid(w, h, _jitter(rnd, 45, 8));
+    final floor1 = cv.Mat.zeros(h, w, cv.MatType.CV_8UC1);
+    cv.randu(floor1, cv.Scalar.all(60), cv.Scalar.all(200));
+    final floor = cv.cvtColor(floor1, cv.COLOR_GRAY2BGR); // gray carpet speckle, like the real one
+    floor1.dispose();
+    final coarse = cv.resize(cv.resize(floor, (w ~/ 3, h ~/ 3), interpolation: cv.INTER_NEAREST), (w, h),
+        interpolation: cv.INTER_NEAREST);
+    final split = (h * (0.55 + rnd.nextDouble() * 0.15)).round();
+    final roi = cv.Mat.zeros(h, w, cv.MatType.CV_8UC1);
+    cv.fillPoly(roi, cv.VecVecPoint.fromList([[cv.Point(0, split), cv.Point(w, split - 80 + rnd.nextInt(160)), cv.Point(w, h), cv.Point(0, h)]]), cv.Scalar.all(255));
+    coarse.copyTo(bg, mask: roi);
+    for (final m in [floor, coarse, roi]) {
+      m.dispose();
+    }
+  }
+  if (kind == 'dense_table' || kind == 'phone_shadow') {
+    bg.dispose();
+    bg = _solid(w, h, _jitter(rnd, 40, 8));
+    _stripes(bg, rnd, 25, 6);
   }
   if (kind == 'grid_on_dark_desk' || kind == 'cables') {
     final desk = _solid(w, h, _jitter(rnd, 38, 6));
@@ -122,6 +147,8 @@ SyntheticScene buildScene(String kind, int seed) {
       _softShadowBand(bg, quad, rnd, 0.10);
     case 'shadow':
       _shadow(bg, w, h, rnd, 0.45);
+    case 'phone_shadow':
+      _blobShadow(bg, quad, rnd);
     case 'glare':
       _glare(bg, quad, rnd);
     case 'finger':
@@ -257,6 +284,7 @@ cv.Mat _sheet(String kind, math.Random rnd) {
   final style = switch (kind) {
     'grid_on_dark_desk' => 'grid',
     'ruled_on_gray' => 'ruled',
+    'dense_table' || 'phone_shadow' || 'speckle_floor' => 'table',
     _ => ['plain', 'text', 'grid', 'ruled'][rnd.nextInt(4)],
   };
   if (style == 'grid') {
@@ -272,7 +300,34 @@ cv.Mat _sheet(String kind, math.Random rnd) {
     }
     cv.line(img, cv.Point(70, 0), cv.Point(70, sh), cv.Scalar(120, 120, 220), thickness: 2);
   }
-  if (style != 'plain') {
+  if (style == 'table') {
+    // bold printed table: header row and 4 columns, dark lines
+    final left = 40, right = sw - 40, top = 60, bottom = sh - 40;
+    cv.rectangle(img, cv.Rect(left, top, right - left, bottom - top), cv.Scalar.all(40), thickness: 3);
+    for (final f in [0.18, 0.45, 0.72]) {
+      final x = (left + (right - left) * f).round();
+      cv.line(img, cv.Point(x, top), cv.Point(x, bottom), cv.Scalar.all(40), thickness: 2);
+    }
+    for (final f in [0.12, 0.38, 0.65]) {
+      final y = (top + (bottom - top) * f).round();
+      cv.line(img, cv.Point(left, y), cv.Point(right, y), cv.Scalar.all(40), thickness: 2);
+    }
+    // dense handwriting filling the cells
+    for (var y = top + 12; y < bottom - 8; y += 13) {
+      var x = left + 8;
+      while (x < right - 20) {
+        final len = 6 + rnd.nextInt(28);
+        cv.line(img, cv.Point(x, y), cv.Point(math.min(x + len, right - 8), y + rnd.nextInt(7) - 3),
+            cv.Scalar(90.0 + rnd.nextInt(50), 60.0 + rnd.nextInt(40), 50.0 + rnd.nextInt(40)), thickness: 2);
+        x += len + 3 + rnd.nextInt(8);
+      }
+    }
+    // printed title above the table
+    for (var x = 60; x < sw - 80; x += 14) {
+      cv.line(img, cv.Point(x, 30), cv.Point(x + 9, 30), cv.Scalar.all(30), thickness: 3);
+    }
+  }
+  if (style != 'plain' && style != 'table') {
     // "handwriting": rows of short dark strokes
     for (var y = 90; y < sh - 60; y += 30) {
       var x = 90;
@@ -401,6 +456,24 @@ void _noise(cv.Mat img, math.Random rnd, double std) {
   final out = cv.subtract(added, offset);
   out.copyTo(img);
   for (final m in [n, added, offset, out]) {
+    m.dispose();
+  }
+}
+
+void _blobShadow(cv.Mat img, List<math.Point<double>> quad, math.Random rnd) {
+  // the phone's own soft shadow: a big rounded dark blob lying across the middle of the sheet
+  final cx = quad.map((p) => p.x).reduce((a, b) => a + b) / 4;
+  final cy = quad.map((p) => p.y).reduce((a, b) => a + b) / 4;
+  final mask = cv.Mat.zeros(img.rows, img.cols, cv.MatType.CV_8UC1);
+  cv.ellipse(mask, cv.Point((cx + rnd.nextInt(160) - 80).round(), (cy + rnd.nextInt(200) - 100).round()),
+      cv.Point(220 + rnd.nextInt(80), 120 + rnd.nextInt(60)), rnd.nextDouble() * 180, 0, 360, cv.Scalar.all(255),
+      thickness: -1);
+  final blurred = cv.gaussianBlur(mask, (0, 0), 35);
+  final inv = cv.convertScaleAbs(blurred, alpha: -0.4, beta: 255);
+  final inv3 = cv.cvtColor(inv, cv.COLOR_GRAY2BGR);
+  final out = cv.multiply(img, inv3, scale: 1 / 255);
+  out.copyTo(img);
+  for (final m in [mask, blurred, inv, inv3, out]) {
     m.dispose();
   }
 }
