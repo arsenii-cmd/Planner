@@ -214,6 +214,14 @@ DocumentDetection? _findDocument(cv.Mat photo, {bool live = false}) {
       final (otsu, binary) = cv.threshold(image, 0, 255, cv.THRESH_OTSU);
       regions(target, keep(binary));
 
+      // Closing can join a nearby textured background to a page corner.
+      // Use a wider opening on the Otsu mask without closing the gaps again.
+      if ((target.best?.confidence ?? 0) < 0.9) {
+        target.considerContours(
+          keep(cv.morphologyEx(binary, cv.MORPH_OPEN, kernel, iterations: 2)),
+        );
+      }
+
       // On a two-tone background Otsu may separate the background colours.
       // Estimate paper white from the bright tail, suppressing narrow ink lines.
       final white = _paperLevel(image);
