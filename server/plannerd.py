@@ -13,7 +13,7 @@ plain HTTP on 127.0.0.1:<local_port> for the Serpantinum panel):
   POST /api/series/<series>/delete
   POST /api/quick          {"text", "date"?} -> parse Russian free text ("завтра 18:00 занятие"), create it
   PUT/GET/HEAD /api/files/<id>       -> attachment bytes (<= 100 MB, DATA_DIR/files/<id>)
-  POST /api/convert?to=pdf            -> docx/doc/odt/rtf bytes in, PDF out (soffice, in /dev/shm)
+  POST /api/convert?to=pdf            -> document/sheet/slides/image/text bytes in, PDF out (soffice, in /dev/shm)
   POST /api/sync           {"since": seq, "changes": [item...]}
                            -> {"seq": seq, "changes": [item...]}
 Requests from loopback need no token; everything else needs
@@ -92,6 +92,13 @@ CHUNK = 1024 * 1024
 FILE_CRYPTO_OVERHEAD = 28
 FILE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CONVERT_EXTS = ("docx", "doc", "odt", "rtf")
+# Opened by LibreOffice as they are; any other file goes in as UTF-8 text, binaries are refused.
+CONVERT_DIRECT = CONVERT_EXTS + (
+    "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "odg", "html", "htm", "xml",
+    "fodt", "fods", "fodp", "wpd", "vsd", "vsdx", "pub",
+    "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "svg")
+CONVERT_EXT_RE = re.compile(r"[a-z0-9]{1,10}")
+NOT_CONVERTIBLE = "Этот формат не перевести в PDF"
 CONVERT_LOCK = threading.Lock()
 FIELDS = ("id", "kind", "title", "body", "date", "start_time", "end_time",
           "done", "color", "remind", "series", "updated_at", "deleted", "device", "blob", "parent", "meta")
@@ -519,6 +526,23 @@ def safe_name(title, fallback):
     return fallback if not name or set(name) == {"."} else name
 
 
+def gui_env():
+    """Environment for GUI helpers (zenity, xdg-open). The service starts with the user manager,
+    before Hyprland exports WAYLAND_DISPLAY/DISPLAY, so read the current values from systemd."""
+    env = dict(os.environ)
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return env
+    for line in out.splitlines():
+        key, _, value = line.partition("=")
+        if key in ("WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "HYPRLAND_INSTANCE_SIGNATURE",
+                   "XDG_SESSION_TYPE", "GTK_USE_PORTAL") and value:
+            env[key] = value
+    return env
+
+
 def desktop_notify(title, body):
     """notify-send for new incoming files (tests replace this)."""
     try:
@@ -585,6 +609,23 @@ def pdf_page(file_id, path, n, width):
 
 
 def convert_pdf(data, ext):
+    """Any supported file -> PDF bytes. A PDF comes back as is; unknown extensions are
+    converted as UTF-8 text when they decode as text, otherwise refused with 415."""
+    ext = (ext or "").lower()
+    if not CONVERT_EXT_RE.fullmatch(ext):
+        ext = ""
+    if ext == "pdf" and data.startswith(b"%PDF"):
+        return data
+    infilter = []
+    if ext not in CONVERT_DIRECT:
+        if b"\x00" in data:
+            raise PanelError(415, NOT_CONVERTIBLE)
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PanelError(415, NOT_CONVERTIBLE) from exc
+        ext = "txt"
+        infilter = ["--infilter=Text (encoded):UTF8"]
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice:
         raise PanelError(501, "convert unavailable")
@@ -597,7 +638,7 @@ def convert_pdf(data, ext):
             src = tmp / ("in." + ext)
             src.write_bytes(data)
             subprocess.run([soffice, "--headless", "--norestore",
-                            "-env:UserInstallation=" + (tmp / "profile").as_uri(),
+                            "-env:UserInstallation=" + (tmp / "profile").as_uri(), *infilter,
                             "--convert-to", "pdf", "--outdir", directory, str(src)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=90, check=True, env=dict(os.environ, HOME=directory))
@@ -685,7 +726,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             panel_endpoint = (
                 (method == "GET" and parts in (["api", "tree"], ["api", "attachments"]))
-                or (method == "POST" and parts in (["api", "folders"], ["api", "pick"], ["api", "import"]))
+                or (method == "POST" and parts in (["api", "folders"], ["api", "pick"], ["api", "pick-pdf"],
+                                                   ["api", "import"]))
                 or (method == "POST" and len(parts) == 4 and parts[:2] == ["api", "files"]
                     and parts[3] in ("open", "pdf", "save"))
                 or (method == "GET" and len(parts) == 4 and parts[:2] == ["api", "files"]
@@ -847,24 +889,47 @@ class Handler(BaseHTTPRequestHandler):
                     results.append({"path": raw, "ok": False, "status": 500,
                                     "error": "Не удалось прочитать файл"})
             return {"results": results}
-        try:
-            picked = subprocess.run(["zenity", "--file-selection", "--title=Прикрепить файл"],
-                                    capture_output=True, text=True, timeout=600)
-            if picked.returncode == 1:
+        if parts[1] == "pick-pdf":
+            path = self._zenity_pick("Файл для перевода в PDF")
+            if path is None:
                 return {"cancelled": True}
-            if picked.returncode != 0 or not picked.stdout:
-                raise PanelError(502, "Не удалось открыть окно выбора файла")
-            path = Path(picked.stdout.removesuffix("\n"))
-            if not path.is_file():
-                raise PanelError(400, "Выберите обычный файл")
+            try:
+                with path.open("rb") as source:
+                    data = source.read(MAX_CONVERT + 1)
+            except OSError as exc:
+                raise PanelError(500, "Не удалось прочитать файл") from exc
+            if len(data) > MAX_CONVERT:
+                raise PanelError(413, "Файл слишком большой для PDF (больше 30 МБ)")
+            ext = path.suffix.lower().lstrip(".")
+            pdf = self._cloud_pdf(data, ext) if self.cloud is not None else convert_pdf(data, ext)
+            return self._save_file(path.stem + ".pdf", parent, io.BytesIO(pdf))
+        path = self._zenity_pick("Прикрепить файл")
+        if path is None:
+            return {"cancelled": True}
+        try:
             with path.open("rb") as source:
                 return self._save_file(path.name, parent, source)
+        except OSError as exc:
+            raise PanelError(500, "Не удалось сохранить выбранный файл") from exc
+
+    @staticmethod
+    def _zenity_pick(title):
+        """Path picked in zenity, or None when the dialog was cancelled."""
+        try:
+            picked = subprocess.run(["zenity", "--file-selection", "--title=" + title],
+                                    capture_output=True, text=True, timeout=600, env=gui_env())
         except FileNotFoundError as exc:
             raise PanelError(404, "Файл или zenity не найден") from exc
         except subprocess.TimeoutExpired as exc:
             raise PanelError(408, "Время выбора файла истекло") from exc
-        except OSError as exc:
-            raise PanelError(500, "Не удалось сохранить выбранный файл") from exc
+        if picked.returncode == 1:
+            return None
+        if picked.returncode != 0 or not picked.stdout:
+            raise PanelError(502, "Не удалось открыть окно выбора файла")
+        path = Path(picked.stdout.removesuffix("\n"))
+        if not path.is_file():
+            raise PanelError(400, "Выберите обычный файл")
+        return path
 
     @staticmethod
     def _note_name(note):
@@ -926,6 +991,10 @@ class Handler(BaseHTTPRequestHandler):
             exc.close()
             if exc.code == 501:
                 raise PanelError(501, "Перевод в PDF недоступен на сервере") from exc
+            if exc.code == 415:
+                raise PanelError(415, NOT_CONVERTIBLE) from exc
+            if exc.code == 413:
+                raise PanelError(413, "Файл слишком большой для PDF (больше 30 МБ)") from exc
             raise PanelError(502, "Облако вернуло ошибку %d" % exc.code) from exc
         except (URLError, OSError) as exc:  # includes timeouts
             raise PanelError(502, "Облако недоступно") from exc
@@ -943,8 +1012,8 @@ class Handler(BaseHTTPRequestHandler):
         ext = Path(title).suffix.lower().lstrip(".")
         if title in ("", ".", "..") or "\x00" in title or len(title.encode("utf-8", "replace")) > 255:
             title = file_id + ("." + ext if ext in CONVERT_EXTS else "")
-        if action == "pdf" and ext not in CONVERT_EXTS:
-            raise PanelError(400, "Формат не поддерживается для PDF")
+        if action == "pdf" and ext == "pdf":
+            raise PanelError(400, "Это уже PDF")
         if action in ("pdfinfo", "page") and ext != "pdf":
             raise PanelError(400, "Это не PDF")
         if action == "raw" and ext not in RAW_TYPES:
@@ -1003,7 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
                     named.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     if not named.is_symlink():
                         named.symlink_to(path)
-                    subprocess.Popen(["xdg-open", str(named)], start_new_session=True,
+                    subprocess.Popen(["xdg-open", str(named)], start_new_session=True, env=gui_env(),
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
                 return {"ok": True}
@@ -1096,8 +1165,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._send(413, {"error": "document too large"})
         ext = os.path.splitext(self.headers.get("X-Filename") or "")[1].lstrip(".").lower()
-        if ext not in CONVERT_EXTS:
-            ext = "docx"
+        if not ext:
+            ext = "docx"  # older clients sent no name for a .docx
         data = self.rfile.read(length)
         if len(data) < length:
             return self._send(400, {"error": "body shorter than Content-Length"})

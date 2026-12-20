@@ -109,7 +109,8 @@ ShellRoot {
         }
         function fmtDate(ms) { return ms ? Qt.formatDateTime(new Date(ms), "dd.MM.yyyy HH:mm") : ""; }
         function extOf(name) { let m = /\.([^.]+)$/.exec(name || ""); return m ? m[1].toLowerCase() : ""; }
-        function isDoc(name) { return /^(doc|docx|odt|rtf)$/.test(extOf(name)); }
+        // anything but a PDF can be sent to the hub for conversion (binaries come back with an error)
+        function isDoc(name) { return extOf(name) !== "pdf"; }
         function fileSize(f) {
             let m = f.meta;
             if (typeof m === "string") { try { m = JSON.parse(m); } catch (e) { m = null; } }
@@ -272,6 +273,16 @@ ShellRoot {
             call("POST", "/pick", { parent: parentOrNull() }, function(d) {
                 busyPick = false;
                 setStatus(d.cancelled ? "Отменено" : "Загружено: " + (d.title || ""), false);
+                refresh(true);
+            }, function() { busyPick = false; });
+        }
+        function pickPdf() {
+            if (busyPick) return;
+            busyPick = true;
+            setStatus("Выберите файл; после выбора он переводится в PDF на хабе…", false);
+            call("POST", "/pick-pdf", { parent: parentOrNull() }, function(d) {
+                busyPick = false;
+                setStatus(d.cancelled ? "Отменено" : "PDF создан: " + (d.title || ""), false);
                 refresh(true);
             }, function() { busyPick = false; });
         }
@@ -493,6 +504,7 @@ ShellRoot {
                     Btn { label: "+ Папка"; onClicked: win.newFolder() }
                     Btn { label: "+ .md"; onClicked: win.newNote() }
                     Btn { label: win.busyPick ? "Выбор…" : "Загрузить"; enabled: !win.busyPick; onClicked: win.pickFile() }
+                    Btn { label: "В PDF…"; enabled: !win.busyPick; onClicked: win.pickPdf() }
                     TextField {
                         id: searchField
                         Layout.preferredWidth: 190
