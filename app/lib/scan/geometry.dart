@@ -124,3 +124,114 @@ List<math.Point<double>> smoothCorners(
       previous[i] * 0.55 + next[(i + offset) % 4] * 0.45,
   ];
 }
+
+double _cross(math.Point<double> a, math.Point<double> b) =>
+    a.x * b.y - a.y * b.x;
+
+double polygonArea(List<math.Point<double>> polygon) {
+  var sum = 0.0;
+  for (var i = 0; i < polygon.length; i++) {
+    sum += _cross(polygon[i], polygon[(i + 1) % polygon.length]);
+  }
+  return sum.abs() / 2;
+}
+
+/// Clips a clockwise convex polygon by the four half planes of the other quad.
+double quadIoU(
+  List<math.Point<double>> first,
+  List<math.Point<double>> second,
+) {
+  var overlap = first;
+  for (var i = 0; i < second.length && overlap.isNotEmpty; i++) {
+    final start = second[i];
+    final edge = second[(i + 1) % second.length] - start;
+    final clipped = <math.Point<double>>[];
+    var previous = overlap.last;
+    var before = _cross(edge, previous - start);
+    for (final point in overlap) {
+      final after = _cross(edge, point - start);
+      if ((before < 0) != (after < 0)) {
+        clipped.add(
+          previous + (point - previous) * (before / (before - after)),
+        );
+      }
+      if (after >= 0) clipped.add(point);
+      previous = point;
+      before = after;
+    }
+    overlap = clipped;
+  }
+  final intersection = polygonArea(overlap);
+  final union = polygonArea(first) + polygonArea(second) - intersection;
+  return union > 0 ? (intersection / union).clamp(0, 1) : 0;
+}
+
+math.Point<double> mapFrameToPreview(
+  math.Point<double> point, {
+  required double frameAspect,
+  required double previewAspect,
+  required double sensorAspect,
+  required int turns,
+  required bool mirrored,
+}) {
+  final p = rotateCorner(
+    mapSensorCrop(point, frameAspect, previewAspect, sensorAspect),
+    turns,
+  );
+  return mirrored ? math.Point(1 - p.x, p.y) : p;
+}
+
+/// Centered BoxFit.cover layout. The same rectangle hosts texture and outline.
+({double left, double top, double width, double height}) previewCover(
+  double previewWidth,
+  double previewHeight,
+  double viewWidth,
+  double viewHeight,
+) {
+  final scale = math.max(viewWidth / previewWidth, viewHeight / previewHeight);
+  final width = previewWidth * scale;
+  final height = previewHeight * scale;
+  return (
+    left: (viewWidth - width) / 2,
+    top: (viewHeight - height) / 2,
+    width: width,
+    height: height,
+  );
+}
+
+/// A single detection can neither display a new outline nor move the old one.
+class QuadStabilizer {
+  static const expiry = Duration(milliseconds: 500);
+  List<math.Point<double>>? _previous;
+  Duration? _previousAt;
+  List<math.Point<double>>? _visible;
+
+  List<math.Point<double>>? update(
+    List<math.Point<double>>? corners,
+    Duration at,
+  ) {
+    final previous = _previous;
+    final previousAt = _previousAt;
+    _previous = corners;
+    _previousAt = at;
+    if (corners == null ||
+        previous == null ||
+        previousAt == null ||
+        at - previousAt >= expiry ||
+        quadIoU(previous, corners) <= 0.8) {
+      return null;
+    }
+    final visible = _visible;
+    return _visible = visible != null && quadIoU(visible, corners) > 0.8
+        ? smoothCorners(visible, corners)
+        : corners;
+  }
+
+  void hide() => _visible = null;
+
+  void reset() {
+    hide();
+    _previous = null;
+    _previousAt = null;
+  }
+}

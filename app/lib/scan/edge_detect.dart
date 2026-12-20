@@ -30,8 +30,16 @@ typedef PreviewFrame = ({
   int pixelStride,
   int turns,
 });
+typedef DocumentDetection = ({
+  List<math.Point<double>> corners,
+  double confidence,
+});
+
+const liveDocumentThreshold = 0.43;
+
 typedef PreviewDetection = ({
   List<math.Point<double>> corners,
+  double confidence,
   Uint8List luminance,
   double aspect,
   int turns,
@@ -53,12 +61,15 @@ PreviewDetection? detectPreviewFrame(PreviewFrame frame) {
             bytes[row + (x * frame.width ~/ width) * frame.pixelStride];
       }
     }
-    final corners = _findDocument(image, live: true);
-    if (corners == null) return null;
+    final result = _findDocument(image, live: true);
+    if (result == null || result.confidence < liveDocumentThreshold) {
+      return null;
+    }
     final oriented = _rotate(image, frame.turns);
     try {
       return (
-        corners: corners,
+        corners: result.corners,
+        confidence: result.confidence,
         luminance: _thumbnailLuma(oriented),
         aspect: oriented.cols / oriented.rows,
         turns: frame.turns,
@@ -81,7 +92,7 @@ ScanPhoto prepareScanPhoto(
     final source = _resizeToFit(photo, 3000);
     try {
       final corners =
-          _matchingCorners(source, paths.$4) ?? detectDocument(source);
+          _matchingCorners(source, paths.$4) ?? detectDocument(source).corners;
       _writeJpeg(source, paths.$2, 96);
       _render(source, (
         source: paths.$2,
@@ -164,11 +175,16 @@ cv.Mat _resizeToFit(cv.Mat photo, int limit) {
   ), interpolation: cv.INTER_AREA);
 }
 
-/// Returns TL, TR, BR, BL as fractions of the uncropped image dimensions.
-List<math.Point<double>> detectDocument(cv.Mat photo) =>
-    _findDocument(photo) ?? insetCorners;
+/// Corners are normalized, clockwise from TL. A still with no supported quad
+/// starts at the editable inset frame and has zero detection confidence.
+DocumentDetection detectDocument(cv.Mat photo) {
+  final result = _findDocument(photo);
+  return result != null && result.confidence >= 0.38
+      ? result
+      : (corners: insetCorners, confidence: 0);
+}
 
-List<math.Point<double>>? _findDocument(cv.Mat photo, {bool live = false}) {
+DocumentDetection? _findDocument(cv.Mat photo, {bool live = false}) {
   final smaller = _resizeToFit(photo, 1000);
   final mats = <cv.Mat>[if (!identical(smaller, photo)) smaller];
   cv.Mat keep(cv.Mat mat) {
@@ -181,112 +197,248 @@ List<math.Point<double>>? _findDocument(cv.Mat photo, {bool live = false}) {
     final height = smaller.rows;
     if (math.min(width, height) < 32) return null;
     final gray = live ? smaller : keep(cv.cvtColor(smaller, cv.COLOR_BGR2GRAY));
-    final smooth = keep(
-      live
-          ? cv.gaussianBlur(gray, (5, 5), 0)
-          : cv.bilateralFilter(gray, 7, 45, 45),
+    final luma = keep(cv.gaussianBlur(gray, (3, 3), 0));
+    final scorer = _DocumentScorer(luma);
+    final openedKernel = keep(cv.getStructuringElement(cv.MORPH_RECT, (3, 3)));
+    final closedKernel = keep(cv.getStructuringElement(cv.MORPH_RECT, (7, 7)));
+    final regionBlur = keep(cv.gaussianBlur(gray, (7, 7), 0));
+    final (otsu, binary) = cv.threshold(
+      regionBlur,
+      0,
+      255,
+      cv.THRESH_BINARY | cv.THRESH_OTSU,
     );
+    keep(binary);
+    for (final offset in [0, -16, 18]) {
+      final mask = offset == 0
+          ? binary
+          : keep(
+              cv
+                  .threshold(
+                    regionBlur,
+                    (otsu + offset).clamp(0, 255),
+                    255,
+                    cv.THRESH_BINARY,
+                  )
+                  .$2,
+            );
+      final opened = keep(cv.morphologyEx(mask, cv.MORPH_OPEN, openedKernel));
+      final closed = keep(
+        cv.morphologyEx(opened, cv.MORPH_CLOSE, closedKernel),
+      );
+      scorer.considerContours(closed, region: true);
+    }
+
+    final smooth = live
+        ? regionBlur
+        : keep(cv.bilateralFilter(gray, 7, 45, 45));
     final median = _median(smooth);
-    final canny = keep(
-      cv.canny(smooth, median * 0.42, median * 0.95, l2gradient: true),
-    );
-    final faint = keep(cv.canny(smooth, 9, 26, l2gradient: true));
-    final maps = [canny, faint];
+    final maps = [
+      keep(cv.canny(smooth, median * 0.42, median * 0.95, l2gradient: true)),
+      keep(cv.canny(smooth, 9, 26, l2gradient: true)),
+      keep(
+        cv.adaptiveThreshold(
+          smooth,
+          255,
+          cv.ADAPTIVE_THRESH_GAUSSIAN_C,
+          cv.THRESH_BINARY_INV,
+          31,
+          4,
+        ),
+      ),
+    ];
     if (!live) {
       final hsv = keep(cv.cvtColor(smaller, cv.COLOR_BGR2HSV));
       final saturation = keep(cv.extractChannel(hsv, 1));
       final softSaturation = keep(cv.gaussianBlur(saturation, (5, 5), 0));
       maps.add(keep(cv.canny(softSaturation, 10, 30, l2gradient: true)));
     }
-    final adaptive = keep(
-      cv.adaptiveThreshold(
-        smooth,
-        255,
-        cv.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv.THRESH_BINARY_INV,
-        31,
-        4,
-      ),
-    );
-    maps.add(adaptive);
-    final closeKernel = keep(cv.getStructuringElement(cv.MORPH_RECT, (7, 7)));
-    final dilateKernel = keep(cv.getStructuringElement(cv.MORPH_RECT, (3, 3)));
-    List<math.Point<double>>? best;
-    List<math.Point<double>>? fallback;
-    var bestScore = double.negativeInfinity;
-    var largestContour = 0.0;
-    final minArea = width * height * 0.15;
-
     for (final map in maps) {
-      final closed = keep(cv.morphologyEx(map, cv.MORPH_CLOSE, closeKernel));
-      final edges = keep(cv.dilate(closed, dilateKernel));
-      final (contours, hierarchy) = cv.findContours(
-        edges,
-        cv.RETR_LIST,
-        cv.CHAIN_APPROX_SIMPLE,
-      );
-      try {
-        for (final contour in contours) {
-          final area = cv.contourArea(contour);
-          if (area <= minArea || area >= width * height * 0.98) continue;
-          final perimeter = cv.arcLength(contour, true);
-          for (final epsilon in [0.012, 0.022, 0.035, 0.05]) {
-            final poly = cv.approxPolyDP(contour, perimeter * epsilon, true);
-            try {
-              if (poly.length != 4 || !cv.isContourConvex(poly)) continue;
-              final corners = orderCorners([
-                for (final p in poly)
-                  math.Point(p.x.toDouble(), p.y.toDouble()),
-              ]);
-              final score = documentScore(corners, width, height);
-              if (score != null && score > bestScore) {
-                bestScore = score;
-                best = corners;
-              }
-              break;
-            } finally {
-              poly.dispose();
-            }
-          }
-          if (!live && area > largestContour) {
-            final rect = cv.minAreaRect(contour);
-            final vertices = rect.points;
-            try {
-              final corners = orderCorners([
-                for (final p in vertices) math.Point(p.x, p.y),
-              ]);
-              final (w, h) = quadSize(corners);
-              if (area >= w * h * 0.65 &&
-                  documentScore(corners, width, height) != null) {
-                largestContour = area;
-                fallback = corners;
-              }
-            } finally {
-              vertices.dispose();
-              rect.dispose();
-            }
-          }
-        }
-      } finally {
-        hierarchy.dispose();
-        contours.dispose();
-      }
+      final closed = keep(cv.morphologyEx(map, cv.MORPH_CLOSE, closedKernel));
+      final edges = keep(cv.dilate(closed, openedKernel));
+      scorer.considerContours(edges, region: false);
     }
-
-    final corners = best ?? fallback;
-    if (corners == null) return null;
-    final normalized = [
-      for (final p in corners)
+    final best = scorer.best;
+    if (best == null) return null;
+    final corners = [
+      for (final p in best.corners)
         math.Point(
           (p.x / (width - 1)).clamp(0.0, 1.0),
           (p.y / (height - 1)).clamp(0.0, 1.0),
         ),
     ];
-    return isConvexQuad(normalized) ? normalized : null;
+    return isConvexQuad(corners)
+        ? (corners: corners, confidence: best.confidence)
+        : null;
   } finally {
     for (final mat in mats.reversed) {
       mat.dispose();
     }
+  }
+}
+
+class _DocumentScorer {
+  _DocumentScorer(cv.Mat gray)
+    : width = gray.cols,
+      height = gray.rows,
+      luma = gray.data,
+      radius = (math.min(gray.cols, gray.rows) * 0.012).clamp(3.0, 9.0);
+
+  final int width;
+  final int height;
+  final Uint8List luma;
+  final double radius;
+  DocumentDetection? best;
+
+  void considerContours(cv.Mat mask, {required bool region}) {
+    final (contours, hierarchy) = cv.findContours(
+      mask,
+      region ? cv.RETR_EXTERNAL : cv.RETR_LIST,
+      cv.CHAIN_APPROX_SIMPLE,
+    );
+    try {
+      for (final contour in contours) {
+        final area = cv.contourArea(contour);
+        if (area < width * height * 0.12 || area > width * height * 0.97) {
+          continue;
+        }
+        if (region) {
+          final hullMat = cv.convexHull(contour);
+          final hull = cv.VecPoint.fromMat(hullMat);
+          try {
+            _considerPolygon(hull, area, fitHull: true);
+          } finally {
+            hull.dispose();
+            hullMat.dispose();
+          }
+        } else {
+          _considerPolygon(contour, area, fitHull: false);
+        }
+      }
+    } finally {
+      hierarchy.dispose();
+      contours.dispose();
+    }
+  }
+
+  void _considerPolygon(
+    cv.VecPoint curve,
+    double area, {
+    required bool fitHull,
+  }) {
+    if (curve.length < 4) return;
+    final perimeter = cv.arcLength(curve, true);
+    var found = false;
+    for (final epsilon in [0.009, 0.017, 0.028, 0.045]) {
+      final quad = cv.approxPolyDP(curve, perimeter * epsilon, true);
+      try {
+        if (quad.length == 4 && cv.isContourConvex(quad)) {
+          found = _considerQuad(quad, area);
+          if (found) break;
+        }
+      } finally {
+        quad.dispose();
+      }
+    }
+    if (fitHull && !found) {
+      // Contract the convex hull to four dominant sides, minimizing added area.
+      final fitted = cv.approxPolyN(curve, 4, ensure_convex: false);
+      try {
+        if (fitted.length == 4) _considerQuad(fitted, area);
+      } finally {
+        fitted.dispose();
+      }
+    }
+  }
+
+  bool _considerQuad(cv.VecPoint polygon, double contourArea) {
+    final corners = orderCorners([
+      for (final p in polygon) math.Point(p.x.toDouble(), p.y.toDouble()),
+    ]);
+    final geometry = documentScore(corners, width, height);
+    if (geometry == null) return false;
+    final rectangularity = contourArea / polygonArea(corners);
+    if (rectangularity < 0.62 || rectangularity > 1.25) return false;
+    var weakestGradient = double.infinity;
+    var weakestContrast = double.infinity;
+    var contrast = 0.0;
+    var alignment = 0.0;
+    var border = 0.0;
+    for (var i = 0; i < 4; i++) {
+      final side = _side(corners[i], corners[(i + 1) % 4]);
+      if (side == null) return false;
+      weakestGradient = math.min(weakestGradient, side.gradient);
+      weakestContrast = math.min(weakestContrast, side.contrast.abs());
+      contrast += side.contrast;
+      alignment += side.alignment;
+      border += side.border;
+    }
+    final confidence =
+        0.28 * (weakestGradient / 18).clamp(0, 1) +
+        0.18 * (contrast / (4 * 53)).clamp(0, 1) +
+        0.13 * (weakestContrast / 28).clamp(0, 1) +
+        0.19 * alignment / 4 +
+        0.13 * (1 - (1 - rectangularity).abs()) +
+        0.09 * ((geometry - 0.45) / 0.95).clamp(0, 1) -
+        0.10 * border;
+    if (confidence > (best?.confidence ?? 0)) {
+      best = (corners: corners, confidence: confidence);
+    }
+    return confidence >= 0.38;
+  }
+
+  ({double gradient, double contrast, double alignment, double border})? _side(
+    math.Point<double> a,
+    math.Point<double> b,
+  ) {
+    final edge = b - a;
+    final inward = math.Point(-edge.y, edge.x) * (1 / edge.magnitude);
+    const samples = 24;
+    var valid = 0;
+    var supported = 0;
+    var gradient = 0.0;
+    var centeredGradient = 0.0;
+    var contrast = 0.0;
+    for (var i = 0; i < samples; i++) {
+      final point = a + edge * (0.08 + 0.84 * (i + 0.5) / samples);
+      final near = inward * (radius * 1.35);
+      final far = inward * (radius * 2.0);
+      final outside = _read(point - far);
+      final inside = _read(point + far);
+      if (outside == null || inside == null) continue;
+      valid++;
+      contrast +=
+          (inside + _read(point + near)! - outside - _read(point - near)!) / 2;
+      var peak = 0;
+      var centered = 0;
+      for (var offset = -radius.round(); offset <= radius.round(); offset++) {
+        final before = _read(point + inward * (offset - 1.5));
+        final after = _read(point + inward * (offset + 1.5));
+        if (before == null || after == null) continue;
+        final delta = (after - before).abs();
+        peak = math.max(peak, delta);
+        if (offset.abs() <= radius * 0.45) centered = math.max(centered, delta);
+      }
+      gradient += peak.clamp(0, 50);
+      centeredGradient += centered.clamp(0, 50);
+      if (peak >= 4) supported++;
+    }
+    // Each side needs measurable support across its length, plus room for a
+    // band on either side. An edge running along the frame cannot qualify.
+    if (valid < 15 || supported < 10 || gradient / valid < 3.5) return null;
+    return (
+      gradient: gradient / valid,
+      contrast: contrast / valid,
+      alignment: centeredGradient / gradient,
+      border: 1 - valid / samples,
+    );
+  }
+
+  int? _read(math.Point<double> point) {
+    final x = point.x.round();
+    final y = point.y.round();
+    if (x < 0 || y < 0 || x >= width || y >= height) return null;
+    return luma[y * width + x];
   }
 }
 

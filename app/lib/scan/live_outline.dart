@@ -17,8 +17,9 @@ class LiveOutline extends ValueNotifier<_Outline> {
 
   static const _channel = MethodChannel('dev.arco.planner/scanner');
   static const _interval = Duration(milliseconds: 200);
-  static const _expiry = Duration(milliseconds: 500);
+  static const _expiry = QuadStabilizer.expiry;
   final _clock = Stopwatch()..start();
+  final _stabilizer = QuadStabilizer();
   CameraController? _camera;
   Timer? _hide;
   PreviewDetection? _latest;
@@ -27,7 +28,6 @@ class LiveOutline extends ValueNotifier<_Outline> {
   var _detecting = false;
   var _paused = false;
   var _sensorAspect = 4 / 3;
-  List<math.Point<double>>? _smoothed;
   double? _frameAspect;
 
   bool get _front =>
@@ -96,31 +96,42 @@ class LiveOutline extends ValueNotifier<_Outline> {
         pixelStride: plane.bytesPerPixel ?? 1,
         turns: turns,
       ), debugLabel: 'scan preview');
-      if (!identical(_camera, camera) || _paused || detection == null) return;
+      if (!identical(_camera, camera) || _paused) return;
       final age = _clock.elapsed - at;
-      if (age >= _expiry) return;
       final previewAspect = camera.value.aspectRatio;
       final frameAspect = frame.width / frame.height;
-      final previous = _smoothed;
-      final corners = previous == null || frameAspect != _frameAspect
-          ? detection.corners
-          : smoothCorners(previous, detection.corners);
-      _smoothed = corners;
+      if (_frameAspect != null && frameAspect != _frameAspect) _clear(turns);
       _frameAspect = frameAspect;
+      final corners = _stabilizer.update(
+        age < _expiry ? detection?.corners : null,
+        at,
+      );
+      if (corners == null || detection == null) return;
       _latestAt = at;
       _latest = (
         corners: corners,
+        confidence: detection.confidence,
         luminance: detection.luminance,
         aspect: detection.aspect,
         turns: turns,
       );
       _hide?.cancel();
-      _hide = Timer(_expiry - age, () => _clear(turns));
+      _hide = Timer(_expiry - age, () {
+        _stabilizer.hide();
+        _hideOutline(turns);
+      });
       value = (
         turns: turns,
         corners: [
           for (final p in corners)
-            _toPreview(p, frameAspect, previewAspect, turns),
+            mapFrameToPreview(
+              p,
+              frameAspect: frameAspect,
+              previewAspect: previewAspect,
+              sensorAspect: _sensorAspect,
+              turns: turns,
+              mirrored: _front,
+            ),
         ],
       );
     } catch (e) {
@@ -133,25 +144,16 @@ class LiveOutline extends ValueNotifier<_Outline> {
     }
   }
 
-  math.Point<double> _toPreview(
-    math.Point<double> point,
-    double from,
-    double to,
-    int turns,
-  ) {
-    final p = rotateCorner(
-      mapSensorCrop(point, from, to, _sensorAspect),
-      turns,
-    );
-    return _front ? math.Point(1 - p.x, p.y) : p;
+  void _clear(int turns) {
+    _stabilizer.reset();
+    _frameAspect = null;
+    _hideOutline(turns);
   }
 
-  void _clear(int turns) {
+  void _hideOutline(int turns) {
     _hide?.cancel();
     _latest = null;
     _latestAt = null;
-    _smoothed = null;
-    _frameAspect = null;
     value = (turns: turns, corners: null);
   }
 
@@ -179,27 +181,39 @@ class ScanViewfinder extends StatelessWidget {
     builder: (context, view, preview) {
       final raw = camera.value.previewSize!;
       final size = view.turns.isOdd ? Size(raw.height, raw.width) : raw;
-      // The texture and outline are fitted and clipped together. The overlay
-      // therefore gets exactly the same cover scale and center offset.
-      return FittedBox(
-        fit: BoxFit.cover,
-        clipBehavior: Clip.hardEdge,
-        child: SizedBox.fromSize(
-          size: size,
-          child: Stack(
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final cover = previewCover(
+            size.width,
+            size.height,
+            constraints.maxWidth,
+            constraints.maxHeight,
+          );
+          return Stack(
             fit: StackFit.expand,
             children: [
-              preview!,
-              if (view.corners case final corners?)
-                CustomPaint(
-                  painter: _OutlinePainter(
-                    corners,
-                    Theme.of(context).colorScheme.primary,
-                  ),
+              Positioned(
+                left: cover.left,
+                top: cover.top,
+                width: cover.width,
+                height: cover.height,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    preview!,
+                    if (view.corners case final corners?)
+                      CustomPaint(
+                        painter: _OutlinePainter(
+                          corners,
+                          Theme.of(context).colorScheme.primary,
+                        ),
+                      ),
+                  ],
                 ),
+              ),
             ],
-          ),
-        ),
+          );
+        },
       );
     },
   );

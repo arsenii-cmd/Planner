@@ -101,7 +101,7 @@ void main() {
     test('OpenCV finds a rotated white page on a $label background', () {
       final image = _makePhoto(lowContrast: lowContrast);
       addTearDown(image.dispose);
-      final actual = detectDocument(image);
+      final actual = detectDocument(image).corners;
       for (var i = 0; i < 4; i++) {
         final pixel = math.Point(
           actual[i].x * (image.cols - 1),
@@ -121,7 +121,7 @@ void main() {
     final image = cv.Mat.fromScalar(400, 600, cv.MatType.CV_8UC3, gray);
     addTearDown(gray.dispose);
     addTearDown(image.dispose);
-    expect(detectDocument(image), insetCorners);
+    expect(detectDocument(image), (corners: insetCorners, confidence: 0.0));
   });
 
   test(
