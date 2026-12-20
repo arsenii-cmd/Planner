@@ -5,6 +5,7 @@ import '../cloud.dart';
 import '../db.dart';
 import '../files.dart';
 import '../models.dart';
+import '../scan/scan_screen.dart';
 import '../theme.dart';
 import 'attachments.dart';
 import 'note_editor.dart';
@@ -81,6 +82,11 @@ class _CloudScreenState extends State<CloudScreen> {
                     icon: Icons.upload_file_rounded,
                     label: 'Загрузить файл',
                     onTap: () => pickAndAttach(context, folder?.id),
+                  ),
+                  _HeaderAction(
+                    icon: Icons.document_scanner_outlined,
+                    label: 'Сканировать',
+                    onTap: () => scanToCloud(context, folder?.id),
                   ),
                 ],
               ),
