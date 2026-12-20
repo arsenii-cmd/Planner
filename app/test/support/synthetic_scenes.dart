@@ -93,6 +93,7 @@ SyntheticScene buildScene(String kind, int seed) {
   final area = switch (kind) {
     'small_sheet' => 0.18 + rnd.nextDouble() * 0.06,
     'large_sheet' => 0.66 + rnd.nextDouble() * 0.08,
+    'rotated' => 0.24 + rnd.nextDouble() * 0.10, // a rotated A4 needs room inside a 3:4 frame
     _ => 0.32 + rnd.nextDouble() * 0.22,
   };
   final angle = switch (kind) {

@@ -185,91 +185,101 @@ DocumentDetection detectDocument(cv.Mat photo) {
 }
 
 DocumentDetection? _findDocument(cv.Mat photo, {bool live = false}) {
-  final smaller = _resizeToFit(photo, 1000);
-  final mats = <cv.Mat>[if (!identical(smaller, photo)) smaller];
+  final small = _resizeToFit(photo, 720);
+  final mats = <cv.Mat>[if (!identical(small, photo)) small];
   cv.Mat keep(cv.Mat mat) {
     mats.add(mat);
     return mat;
   }
 
   try {
-    final width = smaller.cols;
-    final height = smaller.rows;
-    if (math.min(width, height) < 32) return null;
-    final gray = live ? smaller : keep(cv.cvtColor(smaller, cv.COLOR_BGR2GRAY));
+    final short = math.min(small.cols, small.rows);
+    if (short < 32) return null;
+    final gray = live ? small : keep(cv.cvtColor(small, cv.COLOR_BGR2GRAY));
     final luma = keep(cv.gaussianBlur(gray, (3, 3), 0));
     final scorer = _DocumentScorer(luma);
-    final openedKernel = keep(cv.getStructuringElement(cv.MORPH_RECT, (3, 3)));
-    final closedKernel = keep(cv.getStructuringElement(cv.MORPH_RECT, (7, 7)));
-    final regionBlur = keep(cv.gaussianBlur(gray, (7, 7), 0));
-    final (otsu, binary) = cv.threshold(
-      regionBlur,
-      0,
-      255,
-      cv.THRESH_BINARY | cv.THRESH_OTSU,
-    );
-    keep(binary);
-    for (final offset in [0, -16, 18]) {
-      final mask = offset == 0
-          ? binary
-          : keep(
-              cv
-                  .threshold(
-                    regionBlur,
-                    (otsu + offset).clamp(0, 255),
-                    255,
-                    cv.THRESH_BINARY,
-                  )
-                  .$2,
-            );
-      final opened = keep(cv.morphologyEx(mask, cv.MORPH_OPEN, openedKernel));
-      final closed = keep(
-        cv.morphologyEx(opened, cv.MORPH_CLOSE, closedKernel),
-      );
-      scorer.considerContours(closed, region: true);
+    final size = math.max(5, (short * 0.032).round() | 1);
+    final kernel = keep(cv.getStructuringElement(cv.MORPH_RECT, (size, size)));
+    final fine = keep(cv.getStructuringElement(cv.MORPH_RECT, (5, 5)));
+
+    // Remove thin bright protrusions before bridging dark gaps. Reversing
+    // these steps can fuse a cable or a textured background to the sheet.
+    void regions(_DocumentScorer target, cv.Mat mask) {
+      final opened = keep(cv.morphologyEx(mask, cv.MORPH_OPEN, kernel));
+      final closed = keep(cv.morphologyEx(opened, cv.MORPH_CLOSE, kernel));
+      target.considerContours(closed);
     }
 
-    final smooth = live
-        ? regionBlur
-        : keep(cv.bilateralFilter(gray, 7, 45, 45));
-    final median = _median(smooth);
-    final maps = [
-      keep(cv.canny(smooth, median * 0.42, median * 0.95, l2gradient: true)),
-      keep(cv.canny(smooth, 9, 26, l2gradient: true)),
-      keep(
-        cv.adaptiveThreshold(
-          smooth,
-          255,
-          cv.ADAPTIVE_THRESH_GAUSSIAN_C,
-          cv.THRESH_BINARY_INV,
-          31,
-          4,
-        ),
-      ),
-    ];
-    if (!live) {
-      final hsv = keep(cv.cvtColor(smaller, cv.COLOR_BGR2HSV));
-      final saturation = keep(cv.extractChannel(hsv, 1));
-      final softSaturation = keep(cv.gaussianBlur(saturation, (5, 5), 0));
-      maps.add(keep(cv.canny(softSaturation, 10, 30, l2gradient: true)));
+    void segment(_DocumentScorer target, cv.Mat image) {
+      final (otsu, binary) = cv.threshold(image, 0, 255, cv.THRESH_OTSU);
+      regions(target, keep(binary));
+
+      // On a two-tone background Otsu may separate the background colours.
+      // Estimate paper white from the bright tail, suppressing narrow ink lines.
+      final white = _paperLevel(image);
+      if (white > otsu + 5 || target.best == null) {
+        final bright = keep(
+          cv.threshold(image, white.toDouble(), 255, cv.THRESH_BINARY).$2,
+        );
+        regions(target, keep(cv.morphologyEx(bright, cv.MORPH_CLOSE, fine)));
+      }
+
+      // A cast shadow can leave only part of the sheet above Otsu.
+      if ((target.best?.confidence ?? 0) < 0.9) {
+        regions(
+          target,
+          keep(cv.threshold(image, otsu * 0.78, 255, cv.THRESH_BINARY).$2),
+        );
+      }
     }
-    for (final map in maps) {
-      final closed = keep(cv.morphologyEx(map, cv.MORPH_CLOSE, closedKernel));
-      final edges = keep(cv.dilate(closed, openedKernel));
-      scorer.considerContours(edges, region: false);
+
+    final blur = keep(cv.gaussianBlur(luma, (5, 5), 0));
+    segment(scorer, blur);
+    if (!live && (scorer.best?.confidence ?? 0) < 0.9) {
+      // The minimum BGR channel discounts saturated backgrounds even when
+      // their luminance is close to the paper's.
+      final blue = keep(cv.extractChannel(small, 0));
+      final green = keep(cv.extractChannel(small, 1));
+      final red = keep(cv.extractChannel(small, 2));
+      final neutral = keep(cv.min(keep(cv.min(blue, green)), red));
+      final smooth = keep(cv.gaussianBlur(neutral, (5, 5), 0));
+      final color = _DocumentScorer(smooth);
+      segment(color, smooth);
+      if ((color.best?.confidence ?? 0) > (scorer.best?.confidence ?? 0)) {
+        scorer.best = color.best;
+      }
+    }
+    if ((scorer.best?.confidence ?? 0) < 0.85) {
+      // Local edges survive lighting changes across the sheet.
+      final edges = keep(cv.canny(blur, 9, 26, l2gradient: true));
+      scorer.considerContours(
+        keep(cv.morphologyEx(edges, cv.MORPH_CLOSE, fine)),
+        edges: true,
+      );
     }
     final best = scorer.best;
     if (best == null) return null;
-    final corners = [
-      for (final p in best.corners)
-        math.Point(
-          (p.x / (width - 1)).clamp(0.0, 1.0),
-          (p.y / (height - 1)).clamp(0.0, 1.0),
-        ),
-    ];
-    return isConvexQuad(corners)
-        ? (corners: corners, confidence: best.confidence)
-        : null;
+    var corners = best.corners;
+    if (!identical(small, photo)) {
+      corners = [
+        for (final p in corners)
+          math.Point(
+            (p.x + 0.5) * photo.cols / small.cols - 0.5,
+            (p.y + 0.5) * photo.rows / small.rows - 0.5,
+          ),
+      ];
+      final full = keep(cv.cvtColor(photo, cv.COLOR_BGR2GRAY));
+      final sharp = _DocumentScorer(keep(cv.gaussianBlur(full, (3, 3), 0)));
+      final radius = (4 * photo.cols / small.cols).ceil();
+      corners = sharp.fit(corners, radius: radius)?.corners ?? corners;
+    }
+    return (
+      corners: [
+        for (final p in corners)
+          math.Point(p.x / (photo.cols - 1), p.y / (photo.rows - 1)),
+      ],
+      confidence: best.confidence,
+    );
   } finally {
     for (final mat in mats.reversed) {
       mat.dispose();
@@ -277,42 +287,59 @@ DocumentDetection? _findDocument(cv.Mat photo, {bool live = false}) {
   }
 }
 
+int _paperLevel(cv.Mat gray) {
+  final histogram = List<int>.filled(256, 0);
+  final pixels = gray.data;
+  for (var i = 0; i < pixels.length; i += 4) {
+    histogram[pixels[i]]++;
+  }
+  var remaining = pixels.length ~/ 40;
+  for (var i = 255; i > 0; i--) {
+    remaining -= histogram[i];
+    if (remaining <= 0) return math.max(0, i - 12);
+  }
+  return 0;
+}
+
+typedef _Point = math.Point<double>;
+typedef _Hit = ({double t, double offset, double weight});
+typedef _Side = ({_Point start, _Point end, double support});
+
 class _DocumentScorer {
   _DocumentScorer(cv.Mat gray)
     : width = gray.cols,
       height = gray.rows,
-      luma = gray.data,
-      radius = (math.min(gray.cols, gray.rows) * 0.012).clamp(3.0, 9.0);
+      luma = gray.data;
 
   final int width;
   final int height;
   final Uint8List luma;
-  final double radius;
   DocumentDetection? best;
 
-  void considerContours(cv.Mat mask, {required bool region}) {
+  void considerContours(cv.Mat mask, {bool edges = false}) {
     final (contours, hierarchy) = cv.findContours(
       mask,
-      region ? cv.RETR_EXTERNAL : cv.RETR_LIST,
+      edges ? cv.RETR_LIST : cv.RETR_EXTERNAL,
       cv.CHAIN_APPROX_SIMPLE,
     );
     try {
       for (final contour in contours) {
         final area = cv.contourArea(contour);
-        if (area < width * height * 0.12 || area > width * height * 0.97) {
+        if (area < width * height * 0.11 || area > width * height * 0.97) {
           continue;
         }
-        if (region) {
-          final hullMat = cv.convexHull(contour);
-          final hull = cv.VecPoint.fromMat(hullMat);
-          try {
-            _considerPolygon(hull, area, fitHull: true);
-          } finally {
-            hull.dispose();
-            hullMat.dispose();
-          }
-        } else {
-          _considerPolygon(contour, area, fitHull: false);
+        final hullMat = cv.convexHull(contour);
+        final hull = cv.VecPoint.fromMat(hullMat);
+        try {
+          if (hull.length < 4) continue;
+          // Contract the hull to four sides even if a corner is missing.
+          _consider(cv.approxPolyN(hull, 4, ensure_convex: false), area);
+          // Inscribed alternative for protrusions such as hands and glare.
+          final perimeter = cv.arcLength(hull, true);
+          _consider(cv.approxPolyDP(hull, perimeter * 0.035, true), area);
+        } finally {
+          hull.dispose();
+          hullMat.dispose();
         }
       }
     } finally {
@@ -321,139 +348,184 @@ class _DocumentScorer {
     }
   }
 
-  void _considerPolygon(
-    cv.VecPoint curve,
-    double area, {
-    required bool fitHull,
-  }) {
-    if (curve.length < 4) return;
-    final perimeter = cv.arcLength(curve, true);
-    var found = false;
-    for (final epsilon in [0.009, 0.017, 0.028, 0.045]) {
-      final quad = cv.approxPolyDP(curve, perimeter * epsilon, true);
-      try {
-        if (quad.length == 4 && cv.isContourConvex(quad)) {
-          found = _considerQuad(quad, area);
-          if (found) break;
-        }
-      } finally {
-        quad.dispose();
+  void _consider(cv.VecPoint polygon, double area) {
+    try {
+      if (polygon.length != 4) return;
+      final corners = orderCorners([
+        for (final p in polygon) math.Point(p.x.toDouble(), p.y.toDouble()),
+      ]);
+      if (documentScore(corners, width, height) == null) return;
+      final fill = area / polygonArea(corners);
+      if (fill < 0.60 || fill > 1.25) return;
+      final candidate = fit(
+        corners,
+        radius: math.max(4, (math.min(width, height) * 0.03).round()),
+      );
+      if (candidate != null && candidate.confidence > (best?.confidence ?? 0)) {
+        best = candidate;
       }
-    }
-    if (fitHull && !found) {
-      // Contract the convex hull to four dominant sides, minimizing added area.
-      final fitted = cv.approxPolyN(curve, 4, ensure_convex: false);
-      try {
-        if (fitted.length == 4) _considerQuad(fitted, area);
-      } finally {
-        fitted.dispose();
-      }
+    } finally {
+      polygon.dispose();
     }
   }
 
-  bool _considerQuad(cv.VecPoint polygon, double contourArea) {
-    final corners = orderCorners([
-      for (final p in polygon) math.Point(p.x.toDouble(), p.y.toDouble()),
-    ]);
-    final geometry = documentScore(corners, width, height);
-    if (geometry == null) return false;
-    final rectangularity = contourArea / polygonArea(corners);
-    if (rectangularity < 0.62 || rectangularity > 1.25) return false;
-    var weakestGradient = double.infinity;
-    var weakestContrast = double.infinity;
-    var contrast = 0.0;
-    var alignment = 0.0;
-    var border = 0.0;
+  DocumentDetection? fit(List<_Point> quad, {required int radius}) {
+    final lines = <_Side>[];
+    var weakest = 1.0, total = 0.0;
     for (var i = 0; i < 4; i++) {
-      final side = _side(corners[i], corners[(i + 1) % 4]);
-      if (side == null) return false;
-      weakestGradient = math.min(weakestGradient, side.gradient);
-      weakestContrast = math.min(weakestContrast, side.contrast.abs());
-      contrast += side.contrast;
-      alignment += side.alignment;
-      border += side.border;
+      final side = _fitSide(quad[i], quad[(i + 1) % 4], radius);
+      if (side == null) return null;
+      lines.add(side);
+      weakest = math.min(weakest, side.support);
+      total += side.support;
     }
-    final confidence =
-        0.28 * (weakestGradient / 18).clamp(0, 1) +
-        0.18 * (contrast / (4 * 53)).clamp(0, 1) +
-        0.13 * (weakestContrast / 28).clamp(0, 1) +
-        0.19 * alignment / 4 +
-        0.13 * (1 - (1 - rectangularity).abs()) +
-        0.09 * ((geometry - 0.45) / 0.95).clamp(0, 1) -
-        0.10 * border;
-    if (confidence > (best?.confidence ?? 0)) {
-      best = (corners: corners, confidence: confidence);
-    }
-    return confidence >= 0.38;
-  }
-
-  ({double gradient, double contrast, double alignment, double border})? _side(
-    math.Point<double> a,
-    math.Point<double> b,
-  ) {
-    final edge = b - a;
-    final inward = math.Point(-edge.y, edge.x) * (1 / edge.magnitude);
-    const samples = 24;
-    var valid = 0;
-    var supported = 0;
-    var gradient = 0.0;
-    var centeredGradient = 0.0;
-    var contrast = 0.0;
-    for (var i = 0; i < samples; i++) {
-      final point = a + edge * (0.08 + 0.84 * (i + 0.5) / samples);
-      final near = inward * (radius * 1.35);
-      final far = inward * (radius * 2.0);
-      final outside = _read(point - far);
-      final inside = _read(point + far);
-      if (outside == null || inside == null) continue;
-      valid++;
-      contrast +=
-          (inside + _read(point + near)! - outside - _read(point - near)!) / 2;
-      var peak = 0;
-      var centered = 0;
-      for (var offset = -radius.round(); offset <= radius.round(); offset++) {
-        final before = _read(point + inward * (offset - 1.5));
-        final after = _read(point + inward * (offset + 1.5));
-        if (before == null || after == null) continue;
-        final delta = (after - before).abs();
-        peak = math.max(peak, delta);
-        if (offset.abs() <= radius * 0.45) centered = math.max(centered, delta);
+    final corners = <_Point>[];
+    for (var i = 0; i < 4; i++) {
+      final a = lines[(i + 3) % 4], b = lines[i];
+      final u = a.end - a.start, v = b.end - b.start;
+      final d = b.start - a.start;
+      final det = u.x * v.y - u.y * v.x;
+      if (det.abs() < 0.2 * u.magnitude * v.magnitude) return null;
+      final p = a.start + u * ((d.x * v.y - d.y * v.x) / det);
+      if (p.x < 0 || p.y < 0 || p.x > width - 1 || p.y > height - 1) {
+        return null;
       }
-      gradient += peak.clamp(0, 50);
-      centeredGradient += centered.clamp(0, 50);
-      if (peak >= 4) supported++;
+      corners.add(p);
     }
-    // Each side needs measurable support across its length, plus room for a
-    // band on either side. An edge running along the frame cannot qualify.
-    if (valid < 15 || supported < 10 || gradient / valid < 3.5) return null;
+    final geometry = documentScore(corners, width, height);
+    if (geometry == null) return null;
     return (
-      gradient: gradient / valid,
-      contrast: contrast / valid,
-      alignment: centeredGradient / gradient,
-      border: 1 - valid / samples,
+      corners: orderCorners(corners),
+      confidence:
+          0.4 * weakest +
+          0.45 * total / 4 +
+          0.15 * (geometry / 1.5).clamp(0, 1),
     );
   }
 
-  int? _read(math.Point<double> point) {
-    final x = point.x.round();
-    final y = point.y.round();
-    if (x < 0 || y < 0 || x >= width || y >= height) return null;
-    return luma[y * width + x];
-  }
-}
+  // Search across the side along the dominant normal axis. This keeps
+  // sampling on pixel centres, including for nearly diagonal documents.
+  _Side? _fitSide(_Point a, _Point b, int radius) {
+    final edge = b - a;
+    final vertical = edge.y.abs() > edge.x.abs();
+    final sign = (vertical ? -edge.y : edge.x).sign.toInt();
+    final stride = vertical ? 1 : width;
+    final limit = vertical ? width : height;
+    final band = math.max(4, radius ~/ 2);
+    const count = 40;
+    final hits = <_Hit>[];
+    for (var i = 0; i < count; i++) {
+      final fraction = (i + 0.5) / count;
+      final row = (vertical ? a.y + fraction * edge.y : a.x + fraction * edge.x)
+          .round();
+      if (row < 0 || row >= (vertical ? height : width)) continue;
+      final t = vertical ? (row - a.y) / edge.y : (row - a.x) / edge.x;
+      final center = vertical ? a.x + t * edge.x : a.y + t * edge.y;
+      final start = math.max(band, center.round() - radius);
+      final end = math.min(limit - 1 - band, center.round() + radius);
+      final base = vertical ? row * width : row;
+      var peak = 4;
+      var position = -1;
+      for (var j = start; j <= end; j++) {
+        final k = base + j * stride;
+        final delta = sign * (luma[k + stride] - luma[k - stride]);
+        if (delta > peak) {
+          peak = delta;
+          position = j;
+        }
+      }
+      if (position < 0) continue;
+      final k = base + position * stride;
+      // A thin line has a strong gradient but little sustained contrast.
+      final contrast =
+          sign * (luma[k + stride * band] - luma[k - stride * band]);
+      if (contrast < 6) continue;
+      // Subpixel peak of the parabola through three adjacent gradients.
+      final left = sign * (luma[k] - luma[k - 2 * stride]);
+      final right = sign * (luma[k + 2 * stride] - luma[k]);
+      final curvature = 2 * peak - left - right;
+      final shift = curvature > 0
+          ? ((right - left) / (2 * curvature)).clamp(-0.5, 0.5)
+          : 0.0;
+      hits.add((
+        t: t,
+        offset: position + shift - center,
+        weight: 0.65 + 0.35 * (contrast / 48).clamp(0, 1),
+      ));
+    }
+    final line = _fitOffsets(hits, minimum: (count * 0.4).ceil());
+    if (line == null) return null;
+    final (:slope, :intercept, :support) = line;
 
-int _median(cv.Mat gray) {
-  final histogram = List<int>.filled(256, 0);
-  final pixels = gray.data;
-  for (var i = 0; i < pixels.length; i += 4) {
-    histogram[pixels[i]]++;
+    // Check polarity over the entire fitted side, including rejected hits.
+    // On a checked cloth, the same grid line alternates light and dark.
+    var contrast = 0;
+    for (var i = 0; i < count; i++) {
+      final t = (i + 0.5) / count;
+      final offset = intercept + t * slope;
+      final x = (a.x + t * edge.x + (vertical ? offset : 0)).round();
+      final y = (a.y + t * edge.y + (vertical ? 0 : offset)).round();
+      if (x < band || x >= width - band || y < band || y >= height - band) {
+        continue;
+      }
+      final k = y * width + x;
+      contrast +=
+          sign *
+          (luma[k + band * stride] - luma[k - band * stride]).clamp(-40, 40);
+    }
+    if (contrast < 5 * count) return null;
+    final axis = vertical
+        ? const math.Point(1.0, 0.0)
+        : const math.Point(0.0, 1.0);
+    return (
+      start: a + axis * intercept,
+      end: b + axis * (intercept + slope),
+      support: support / count,
+    );
   }
-  var remaining = (pixels.length + 3) ~/ 8;
-  for (var i = 0; i < histogram.length; i++) {
-    remaining -= histogram[i];
-    if (remaining < 0) return i;
+
+  static ({double slope, double intercept, double support})? _fitOffsets(
+    List<_Hit> hits, {
+    required int minimum,
+  }) {
+    if (hits.length < minimum) return null;
+
+    // Deterministic two-point consensus, then least squares on inliers.
+    // Fit normal offset as a function of distance along the original side.
+    var bestCount = 0;
+    var slope = 0.0, intercept = 0.0;
+    for (var i = 0; i < hits.length; i += 3) {
+      final p = hits[i];
+      for (var j = hits.length - 1; j > i; j -= 3) {
+        final q = hits[j];
+        if (q.t - p.t < 0.3) break;
+        final m = (q.offset - p.offset) / (q.t - p.t);
+        final c = p.offset - m * p.t;
+        var inliers = 0;
+        for (final h in hits) {
+          if ((h.offset - m * h.t - c).abs() <= 2) inliers++;
+        }
+        if (inliers > bestCount) {
+          bestCount = inliers;
+          slope = m;
+          intercept = c;
+        }
+      }
+    }
+    if (bestCount < minimum) return null;
+    var x = 0.0, y = 0.0, xx = 0.0, xy = 0.0, support = 0.0;
+    for (final h in hits) {
+      if ((h.offset - slope * h.t - intercept).abs() > 2) continue;
+      x += h.t;
+      y += h.offset;
+      xx += h.t * h.t;
+      xy += h.t * h.offset;
+      support += h.weight;
+    }
+    slope = (bestCount * xy - x * y) / (bestCount * xx - x * x);
+    intercept = (y - slope * x) / bestCount;
+    return (slope: slope, intercept: intercept, support: support);
   }
-  return 0;
 }
 
 void _render(cv.Mat photo, ScanEdit edit) {
