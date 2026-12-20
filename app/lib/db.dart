@@ -13,10 +13,18 @@ class LocalDb extends ChangeNotifier {
 
   Database? _db;
 
+  static const _hidden = '''
+    WITH RECURSIVE hidden(id) AS (
+      SELECT id FROM items WHERE deleted = 1 OR trashed > 0
+      UNION
+      SELECT items.id FROM items JOIN hidden ON items.parent = hidden.id
+    )
+  ''';
+
   Future<Database> get _database async {
     return _db ??= await openDatabase(
       p.join(await getDatabasesPath(), 'planner.db'),
-      version: 4,
+      version: 5,
       onCreate: (db, _) async {
         await db.execute('''
           CREATE TABLE items (
@@ -37,6 +45,7 @@ class LocalDb extends ChangeNotifier {
             uploaded INTEGER NOT NULL DEFAULT 1,
             updated_at INTEGER NOT NULL,
             deleted INTEGER NOT NULL DEFAULT 0,
+            trashed INTEGER NOT NULL DEFAULT 0,
             device TEXT NOT NULL DEFAULT '',
             dirty INTEGER NOT NULL DEFAULT 0
           )''');
@@ -51,6 +60,7 @@ class LocalDb extends ChangeNotifier {
           await db.execute('ALTER TABLE items ADD COLUMN local_path TEXT');
           await db.execute('ALTER TABLE items ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 1');
         }
+        if (from < 5) await db.execute('ALTER TABLE items ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0');
       },
     );
   }
@@ -59,7 +69,7 @@ class LocalDb extends ChangeNotifier {
     final db = await _database;
     final rows = await db.query(
       'items',
-      where: "deleted = 0 AND kind IN ('event', 'task') AND date >= ? AND date <= ?",
+      where: "deleted = 0 AND trashed = 0 AND kind IN ('event', 'task') AND date >= ? AND date <= ?",
       whereArgs: [from, to],
       orderBy: "date, COALESCE(start_time, '99:99'), updated_at",
     );
@@ -71,7 +81,7 @@ class LocalDb extends ChangeNotifier {
     final db = await _database;
     final rows = await db.query(
       'items',
-      where: "deleted = 0 AND kind = 'event' AND remind IS NOT NULL AND start_time IS NOT NULL "
+      where: "deleted = 0 AND trashed = 0 AND kind = 'event' AND remind IS NOT NULL AND start_time IS NOT NULL "
           'AND date >= ? AND date <= ?',
       whereArgs: [from, to],
       orderBy: 'date, start_time',
@@ -81,11 +91,8 @@ class LocalDb extends ChangeNotifier {
 
   Future<List<Item>> notes() async {
     final db = await _database;
-    final rows = await db.query(
-      'items',
-      where: "deleted = 0 AND kind = 'note'",
-      orderBy: 'updated_at DESC',
-    );
+    final rows = await db.rawQuery("$_hidden SELECT * FROM items WHERE kind = 'note' "
+        'AND id NOT IN hidden ORDER BY updated_at DESC');
     return rows.map(Item.fromRow).toList();
   }
 
@@ -93,12 +100,9 @@ class LocalDb extends ChangeNotifier {
   /// Files attached to tasks/events never show up here: their parent is not a folder.
   Future<List<Item>> folderContents(String? parent) async {
     final db = await _database;
-    final rows = await db.query(
-      'items',
-      where: "deleted = 0 AND kind IN ('note', 'file', 'folder') AND "
-          "${parent == null ? 'parent IS NULL' : 'parent = ?'}",
-      whereArgs: parent == null ? null : [parent],
-      orderBy: 'updated_at DESC',
+    final rows = await db.rawQuery(
+      "$_hidden SELECT * FROM items WHERE kind IN ('note', 'file', 'folder') "
+      'AND parent IS ? AND id NOT IN hidden ORDER BY updated_at DESC', [parent],
     );
     return rows.map(Item.fromRow).toList();
   }
@@ -106,8 +110,8 @@ class LocalDb extends ChangeNotifier {
   /// Files attached to a task/event/folder.
   Future<List<Item>> files(String parent) async {
     final db = await _database;
-    final rows = await db.query('items',
-        where: "deleted = 0 AND kind = 'file' AND parent = ?", whereArgs: [parent], orderBy: 'updated_at');
+    final rows = await db.rawQuery("$_hidden SELECT * FROM items WHERE kind = 'file' "
+        'AND parent = ? AND id NOT IN hidden ORDER BY updated_at', [parent]);
     return rows.map(Item.fromRow).toList();
   }
 
@@ -124,24 +128,29 @@ class LocalDb extends ChangeNotifier {
     await db.update('items', {'uploaded': 1}, where: 'id = ?', whereArgs: [id]);
   }
 
-  Future<void> setLocalPath(String id, String path) async {
+  Future<bool> setLocalPath(String id, String path) async {
     final db = await _database;
-    await db.update('items', {'local_path': path}, where: 'id = ?', whereArgs: [id]);
+    return await db.update('items', {'local_path': path}, where: 'id = ? AND deleted = 0', whereArgs: [id]) != 0;
   }
 
   /// All live descendants (notes, files, folders) of [ids], recursively.
-  Future<List<Item>> _descendants(DatabaseExecutor db, Iterable<String> ids) async {
+  Future<List<Item>> _descendants(DatabaseExecutor db, Iterable<String> ids, {bool keepTrash = false}) async {
     final out = <Item>[];
     var level = ids.toList();
     final seen = {...level};
     while (level.isNotEmpty) {
-      final rows = await db.query('items',
-          where: 'deleted = 0 AND parent IN (${List.filled(level.length, '?').join(',')})', whereArgs: level);
+      final rows = <Map<String, Object?>>[];
+      for (var i = 0; i < level.length; i += 500) {
+        final ids = level.skip(i).take(500).toList();
+        rows.addAll(await db.query('items',
+            where: 'parent IN (${List.filled(ids.length, '?').join(',')})', whereArgs: ids));
+      }
       level = [];
       for (final r in rows) {
         final it = Item.fromRow(r);
+        if (keepTrash && it.trashed > 0) continue;
         if (seen.add(it.id)) {
-          out.add(it);
+          if (!it.deleted) out.add(it);
           level.add(it.id);
         }
       }
@@ -149,44 +158,66 @@ class LocalDb extends ChangeNotifier {
     return out;
   }
 
-  /// Local create/update/delete: bumps the timestamp and queues it for sync.
+  /// Local create/update: bumps the timestamp and queues it for sync.
   Future<void> save(Item item) async {
-    item.touch();
     final db = await _database;
-    await db.insert('items', item.toRow(dirty: true),
-        conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.transaction((txn) => _saveEdit(txn, item));
     notifyListeners();
   }
 
-  /// Saves several items in one transaction (series create/edit/delete) with one notification.
-  Future<void> saveAll(List<Item> items) async {
-    final db = await _database;
-    await db.transaction((txn) async {
-      final all = [...items];
-      // Deleting a task/event/folder also deletes what hangs under it (the server can't see parents).
-      final gone = [for (final it in items) if (it.deleted) it.id];
-      if (gone.isNotEmpty) {
-        final have = {for (final it in items) it.id};
-        all.addAll((await _descendants(txn, gone)).where((d) => !have.contains(d.id)).map((d) => d..deleted = true));
+  Future<void> _write(DatabaseExecutor db, Item item) async {
+    item.touch();
+    await db.insert('items', item.toRow(dirty: true), conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> _saveEdit(DatabaseExecutor db, Item item) async {
+    final current = await _get(db, item.id);
+    if (current != null) {
+      // An editor can still hold an older snapshot after a delete from another screen/device.
+      if (current.hidden && current.isNewerThan(item)) return;
+      if (current.isNewerThan(item)) {
+        item.updatedAt = current.updatedAt;
+        item.trashed = current.trashed;
       }
-      for (final it in all) {
-        it.touch();
-        await txn.insert('items', it.toRow(dirty: true), conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+    await _write(db, item);
+  }
+
+  /// Saves a series edit and any removals prompted by it in one transaction.
+  Future<int> saveAll(List<Item> items, {Iterable<String> trashIds = const []}) async {
+    final db = await _database;
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    await db.transaction((txn) async {
+      for (final it in items) {
+        await _saveEdit(txn, it);
+      }
+      for (final id in trashIds.toSet()) {
+        final it = await _get(txn, id);
+        if (it != null && !it.hidden) await _write(txn, it..trashed = stamp);
       }
     });
     notifyListeners();
+    return stamp;
   }
 
   /// Events that would overlap the series formed by [items] (same day and title, other series).
   Future<List<Item>> findDuplicates(List<Item> items) async {
-    final dates = [for (final o in items) if (!o.deleted && o.series != null && o.date != null) o.date!]..sort();
+    final dates = [for (final o in items) if (!o.hidden && o.series != null && o.date != null) o.date!]..sort();
     if (dates.isEmpty) return [];
     return duplicatesOf(items, await range(dates.first, dates.last));
   }
 
-  Future<Item?> get(String id) async {
-    final db = await _database;
+  Future<Item?> get(String id) async => _get(await _database, id);
+
+  Future<Item?> _get(DatabaseExecutor db, String id) async {
     final rows = await db.query('items', where: 'id = ?', whereArgs: [id]);
+    return rows.isEmpty ? null : Item.fromRow(rows.first);
+  }
+
+  Future<Item?> getVisible(String id) async => _getVisible(await _database, id);
+
+  Future<Item?> _getVisible(DatabaseExecutor db, String id) async {
+    final rows = await db.rawQuery('$_hidden SELECT * FROM items WHERE id = ? AND id NOT IN hidden', [id]);
     return rows.isEmpty ? null : Item.fromRow(rows.first);
   }
 
@@ -194,7 +225,7 @@ class LocalDb extends ChangeNotifier {
   Future<int> carryOverTasks(String today) async {
     final db = await _database;
     final rows = await db.query('items',
-        where: "kind = 'task' AND deleted = 0 AND done = 0 AND series IS NULL AND date < ?",
+        where: "kind = 'task' AND deleted = 0 AND trashed = 0 AND done = 0 AND series IS NULL AND date < ?",
         whereArgs: [today]);
     if (rows.isEmpty) return 0;
     await saveAll([for (final r in rows) Item.fromRow(r)..date = today]);
@@ -204,37 +235,94 @@ class LocalDb extends ChangeNotifier {
   Future<List<Item>> seriesItems(String series) async {
     final db = await _database;
     final rows = await db.query('items',
-        where: 'deleted = 0 AND series = ?', whereArgs: [series], orderBy: 'date');
+        where: 'deleted = 0 AND trashed = 0 AND series = ?', whereArgs: [series], orderBy: 'date');
     return rows.map(Item.fromRow).toList();
   }
 
-  /// Soft delete. With [cascade] false the children are left alone (see [cascadeDeleted]),
-  /// which lets the UI offer an undo without their content being deleted on the server.
-  Future<void> remove(Item item, {bool cascade = true}) async {
-    item.deleted = true;
-    if (cascade) {
-      await saveAll([item]);
-    } else {
-      await save(item);
+  /// Newest trashed items first, with their contents indented immediately below them.
+  Future<List<(Item, int)>> trashContents() async {
+    final db = await _database;
+    final rows = await db.rawQuery('''
+      WITH RECURSIVE contents(id) AS (
+        SELECT id FROM items WHERE deleted = 0 AND trashed > 0
+        UNION
+        SELECT i.id FROM items i JOIN contents c ON i.parent = c.id WHERE i.deleted = 0
+      )
+      SELECT items.* FROM items JOIN contents USING (id) ORDER BY trashed DESC, updated_at DESC
+    ''');
+    final items = rows.map(Item.fromRow).toList();
+    final ids = {for (final item in items) item.id};
+    final children = <String?, List<Item>>{};
+    for (final item in items) {
+      (children[item.parent] ??= []).add(item);
     }
+    final pending = [for (final item in items.reversed) if (!ids.contains(item.parent)) (item, 0)];
+    final out = <(Item, int)>[];
+    while (pending.isNotEmpty) {
+      final (item, depth) = pending.removeLast();
+      out.add((item, depth));
+      pending.addAll([for (final child in (children[item.id] ?? const <Item>[]).reversed) (child, depth + 1)]);
+    }
+    return out;
   }
 
-  /// Marks everything under [parentId] deleted (after an undo window has closed).
-  Future<void> cascadeDeleted(String parentId) async {
+  Future<void> restore(Iterable<String> ids, {int? stamp}) async {
     final db = await _database;
-    final kids = await _descendants(db, [parentId]);
-    if (kids.isNotEmpty) await saveAll([for (final k in kids) k..deleted = true]);
+    await db.transaction((txn) async {
+      for (final id in ids) {
+        final it = await _get(txn, id);
+        if (it == null || it.deleted || it.trashed == 0 || (stamp != null && it.trashed != stamp)) continue;
+        final parent = it.parent;
+        if (parent != null && !calendarKinds.contains(it.kind)) {
+          final container = await _getVisible(txn, parent);
+          if (container?.kind != ItemKind.folder &&
+              !(it.kind == ItemKind.file && calendarKinds.contains(container?.kind))) {
+            it.parent = null;
+          }
+        }
+        await _write(txn, it..trashed = 0);
+      }
+    });
+    notifyListeners();
   }
 
-  /// Startup cleanup: live children of deleted items (left when the app died during an undo window).
-  Future<void> sweepOrphans() async {
+  /// Purges one trashed item, everything in the trash, or only expired entries.
+  Future<List<Item>> purgeTrash({String? id, int? before}) async {
     final db = await _database;
-    final rows = await db.query('items', columns: ['id'], where: 'deleted = 1');
-    final ids = [for (final r in rows) r['id'] as String];
-    for (var i = 0; i < ids.length; i += 500) {
-      final kids = await _descendants(db, ids.sublist(i, i + 500 > ids.length ? ids.length : i + 500));
-      if (kids.isNotEmpty) await saveAll([for (final k in kids) k..deleted = true]);
+    final removed = await db.transaction((txn) async {
+      final rows = await txn.query('items',
+          where: 'deleted = 0 AND trashed > 0'
+              '${id != null ? ' AND id = ?' : ''}${before != null ? ' AND trashed < ?' : ''}',
+          whereArgs: [?id, ?before]);
+      return _deleteTree(txn, rows.map(Item.fromRow).toList());
+    });
+    if (removed.isNotEmpty) notifyListeners();
+    return removed;
+  }
+
+  Future<List<Item>> _deleteTree(DatabaseExecutor db, List<Item> roots) async {
+    final all = [...roots, ...await _descendants(db, roots.map((it) => it.id))];
+    for (final it in all) {
+      await _write(db, it..deleted = true);
     }
+    return all;
+  }
+
+  /// Clean up files attached to an abandoned draft, or left under old tombstones.
+  Future<List<Item>> sweepOrphans([String? draftId]) async {
+    final db = await _database;
+    final removed = await db.transaction((txn) async {
+      final ids = draftId != null
+          ? [draftId]
+          : [for (final r in await txn.query('items', columns: ['id'], where: 'deleted = 1')) r['id'] as String];
+      final children = await _descendants(txn, ids, keepTrash: draftId == null);
+      for (final it in children) {
+        await _write(txn, it..deleted = true);
+      }
+      return children;
+    });
+    if (removed.isNotEmpty) notifyListeners();
+    return removed;
   }
 
   Future<List<Item>> dirty() async {
@@ -244,9 +332,10 @@ class LocalDb extends ChangeNotifier {
   }
 
   /// Apply changes from the laptop; a newer local edit is kept.
-  Future<void> applyRemote(List<Item> remote) async {
-    if (remote.isEmpty) return;
+  Future<List<Item>> applyRemote(List<Item> remote) async {
+    if (remote.isEmpty) return [];
     final db = await _database;
+    final removed = <Item>[];
     await db.transaction((txn) async {
       for (final r in remote) {
         final cur = await txn.query('items', where: 'id = ?', whereArgs: [r.id]);
@@ -259,9 +348,11 @@ class LocalDb extends ChangeNotifier {
         }
         await txn.insert('items', r.toRow(dirty: false),
             conflictAlgorithm: ConflictAlgorithm.replace);
+        if (r.deleted && r.kind == ItemKind.file) removed.add(r);
       }
     });
     notifyListeners();
+    return removed;
   }
 
   /// Clear the dirty flag only if the item was not edited again meanwhile.

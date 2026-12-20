@@ -8,12 +8,14 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -59,7 +61,7 @@ class WaitMixin:
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         handler = type("H", (plannerd.Handler,), {
-            "store": plannerd.Store(Path(self.tmp) / "w.db"),
+            "store": plannerd.Store(Path(self.tmp) / "w.db", opaque=server_mode),
             "config": {"token": TOKEN, "name": "t"},
             "trust_loopback": not server_mode, "require_blob": server_mode, "timeout": 60,
             "cloud": None})
@@ -481,6 +483,84 @@ class Laptop(unittest.TestCase):
         _, d = self.panel("GET", "/api/tree")
         got = {n["name"]: n["size"] for n in d["notes"]}
         self.assertEqual(got, {"Т.md": 4, "Без названия.md": 0})
+
+    def test_trash_tree_restore_and_purge(self):
+        _, root = self.panel("POST", "/api/folders", {"title": "Папка"})
+        _, sub = self.panel("POST", "/api/folders", {"title": "Вложенная", "parent": root["id"]})
+        _, note = self.panel("POST", "/api/items", {"kind": "note", "title": "Заметка", "parent": sub["id"]})
+        src = self.dir / "saved.txt"
+        src.write_bytes(b"keep until purge")
+        _, imported = self.panel("POST", "/api/import", {"paths": [str(src)], "parent": sub["id"]})
+        file_id = imported["results"][0]["item"]["id"]
+        path = plannerd.DATA_DIR / "files" / file_id
+        url = "/api/trash/" + root["id"]
+        self.assertEqual(self.panel("POST", url + "/move")[0], 200)
+        self.assertEqual(self.panel("GET", "/api/tree?parent=" + sub["id"])[0], 404)
+        self.assertEqual(self.panel("GET", "/api/notes")[1], [])
+        self.assertEqual(self.panel("POST", "/api/files/" + file_id + "/save")[0], 404)
+        self.assertEqual(path.read_bytes(), b"keep until purge")
+        _, trash = self.panel("GET", "/api/trash")
+        self.assertEqual([(i["id"], i["depth"]) for i in trash["items"][:2]], [(root["id"], 0), (sub["id"], 1)])
+        self.assertEqual({(i["id"], i["depth"]) for i in trash["items"][2:]}, {(note["id"], 2), (file_id, 2)})
+        self.assertEqual(self.store.get(note["id"])["trashed"], 0)
+        self.assertEqual(self.panel("POST", url + "/restore")[0], 200)
+        self.assertEqual(self.panel("GET", "/api/tree?parent=" + sub["id"])[1]["files"][0]["id"], file_id)
+        self.panel("POST", url + "/move")
+        self.assertEqual(self.panel("POST", url + "/purge"), (200, {"deleted": 4}))
+        self.assertFalse(path.exists())
+        self.assertTrue(self.store.get(note["id"])["deleted"])
+        self.assertEqual(self.panel("GET", "/api/trash")[1]["items"], [])
+
+    def test_trash_restore_to_root_and_empty(self):
+        now = plannerd.now_ms()
+        changes = [
+            {"id": "removed-parent", "kind": "folder", "deleted": True},
+            {"id": "restorable", "kind": "note", "parent": "removed-parent", "trashed": now - 1},
+            {"id": "other", "kind": "task", "date": "2026-12-01", "trashed": now},
+        ]
+        self.panel("POST", "/api/sync", {"changes": changes})
+        self.assertEqual(self.panel("GET", "/api/items")[1], [])
+        self.assertEqual([i["id"] for i in self.panel("GET", "/api/trash")[1]["items"]], ["other", "restorable"])
+        self.assertEqual(self.panel("POST", "/api/trash/restorable/restore")[0], 200)
+        self.assertIsNone(self.store.get("restorable")["parent"])
+        self.assertEqual(self.panel("POST", "/api/trash/empty"), (200, {"deleted": 1}))
+        self.assertEqual(self.panel("POST", "/api/trash/empty"), (200, {"deleted": 0}))
+
+    def test_trash_expiry_at_start_and_next_day(self):
+        now = datetime.now().replace(microsecond=0)
+        cutoff = int(now.timestamp() * 1000) - plannerd.TRASH_RETENTION_MS
+        self.panel("POST", "/api/sync", {"changes": [
+            {"id": "old-trash", "kind": "note", "trashed": cutoff - 1},
+            {"id": "boundary-trash", "kind": "note", "trashed": cutoff},
+        ]})
+        reminder = plannerd.Reminder(self.store, notify=False)
+        reminder.daily(now)
+        self.assertTrue(self.store.get("old-trash")["deleted"])
+        self.assertFalse(self.store.get("boundary-trash")["deleted"])
+        reminder.daily(now + timedelta(days=1))
+        self.assertTrue(self.store.get("boundary-trash")["deleted"])
+
+    def test_hub_sync_trash_inside_blob_and_accepts_old_payload(self):
+        st, saved = self.panel("POST", "/api/items", {"kind": "note", "title": "Локальная"})
+        self.assertEqual(st, 200)
+        self.panel("POST", "/api/trash/" + saved["id"] + "/move")
+        stamp = self.store.get(saved["id"])["trashed"]
+        self.assertGreater(stamp, 0)
+        self.assertTrue(self.cloud.sync_now()["ok"])
+        old = {"id": saved["id"] + "-legacy", "kind": "note", "updated_at": plannerd.now_ms(),
+               "device": "phone", "blob": self.crypto.encrypt({"title": "Старый клиент"})}
+        st, response = http_json(self.cloud_port, "POST", "/api/sync",
+                                 {"changes": [old]}, token=TOKEN)
+        self.assertEqual(st, 200)
+        wire = next(i for i in response["changes"] if i["id"] == saved["id"])
+        self.assertNotIn("trashed", wire)
+        self.assertEqual(self.crypto.decrypt(wire["blob"])["trashed"], stamp)
+        with sqlite3.connect(Path(self.tmp) / "cloud/data/planner/planner.db") as db:
+            self.assertNotIn("trashed", {r[1] for r in db.execute("PRAGMA table_info(items)")})
+        self.assertEqual(http_json(self.cloud_port, "GET", "/api/trash", token=TOKEN)[0], 403)
+        self.assertTrue(self.cloud.sync_now()["ok"])
+        self.assertEqual(self.store.get(old["id"])["trashed"], 0)
+        self.assertEqual(http_json(self.port, "GET", "/api/trash", host="example.org")[0], 403)
 
     def test_save_endpoints_local_only(self):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

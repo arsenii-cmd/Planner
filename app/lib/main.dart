@@ -33,7 +33,7 @@ Future<void> main() async {
   await initializeDateFormatting('ru_RU');
   await loadDeviceTag();
   await LocalDb.instance.carryOverTasks(dateKey(DateTime.now()));
-  await LocalDb.instance.sweepOrphans();
+  await FileService.instance.dropLocal(await LocalDb.instance.sweepOrphans());
   await SyncService.instance.load();
   await Reminders.init();
   runApp(const PlannerApp());
@@ -137,7 +137,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     Navigator.of(context).popUntil((r) => r.isFirst);
     setState(() => _tab = 1);
     if (id.isEmpty) return;
-    final folder = await LocalDb.instance.get(id);
+    final folder = await LocalDb.instance.getVisible(id);
     if (folder == null || folder.kind != ItemKind.folder || !mounted) return;
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => CloudScreen(folder: folder)));
   }

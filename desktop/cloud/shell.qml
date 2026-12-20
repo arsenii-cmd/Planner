@@ -56,7 +56,8 @@ ShellRoot {
         property string editId: ""
         property string editBaseTitle: ""
         property string editBaseBody: ""
-        property string deleteId: ""
+        property var trashItems: null
+        property string trashRaw: ""
         property var ctxItem: null
         readonly property var sel: itemMap[selId] || null
         property bool escArmed: false
@@ -124,6 +125,8 @@ ShellRoot {
         function iconFor(kind, name) {
             if (kind === "folder") return { g: "\u{F024B}", c: pal.accent2 };
             if (kind === "note") return { g: "\u{F0354}", c: pal.accent };
+            if (kind === "event") return { g: "\u{F00ED}", c: pal.accent };
+            if (kind === "task") return { g: "\u{F0132}", c: pal.accent };
             let e = extOf(name);
             if (e === "pdf") return { g: "\u{F0226}", c: pal.red };
             if (/^(png|jpe?g|gif|webp|bmp|svg)$/.test(e)) return { g: "\u{F021F}", c: pal.accent2 };
@@ -316,20 +319,54 @@ ShellRoot {
         function startRename(it) { if (canModify(it)) renamingId = it.id; }
         function askDelete(it) {
             if (!canModify(it)) return;
-            deleteId = it.id;
+            confirmDelete("Переместить «" + it.name + "» в корзину?"
+                + (it.kind === "folder" ? "\nСодержимое папки переместится вместе с ней." : ""),
+                "Удалить", function() {
+                    if (editing && editId === it.id) editing = false;
+                    call("POST", "/trash/" + encodeURIComponent(it.id) + "/move", {}, function() {
+                        setStatus("Перемещено в корзину", false);
+                        if (selId === it.id) selId = "";
+                        refresh(true);
+                    });
+                });
+        }
+        function confirmDelete(message, label, action) {
+            confirmPop.message = message;
+            confirmPop.label = label;
+            confirmPop.action = action;
             confirmPop.open();
         }
-        function doDelete() {
-            let id = deleteId;
-            deleteId = "";
-            confirmPop.close();
-            if (editing && editId === id) { editing = false; }
-            call("POST", "/items/" + encodeURIComponent(id) + "/delete", {}, function(d) {
-                setStatus("Удалено" + (d.deleted > 1 ? ": " + d.deleted : ""), false);
-                if (selId === id) selId = "";
-                refresh(true);
-            });
-            list.forceActiveFocus();
+        function trashName(it) {
+            let name = it.title || (it.body || "").split("\n")[0] || "Без названия";
+            if (it.kind === "note") return name + ".md";
+            if ((it.kind === "event" || it.kind === "task") && it.date)
+                return name + " · " + Qt.formatDate(new Date(it.date + "T00:00:00"), "dd.MM.yyyy")
+                    + (it.start_time ? " " + it.start_time : "");
+            return name;
+        }
+        function refreshTrash(quiet) {
+            call("GET", "/trash", null, function(d, raw) {
+                if (!trashPop.opened || raw === trashRaw) return;
+                trashRaw = raw;
+                trashItems = d.items;
+            }, function(status, msg) {
+                if (!quiet) trashPop.errorText = msg;
+            }, quiet);
+        }
+        function trashAction(it, action) {
+            let path = "/trash/" + (it ? encodeURIComponent(it.id) + "/" + action : "empty");
+            let run = function() {
+                call("POST", path, {}, function() {
+                    refreshTrash(false);
+                    refresh(true);
+                }, function(status, msg) {
+                    trashPop.errorText = msg;
+                });
+            };
+            trashPop.errorText = "";
+            if (action === "restore") run();
+            else confirmDelete(it ? "Удалить «" + trashName(it) + "» навсегда?" : "Очистить корзину?",
+                               it ? "Удалить навсегда" : "Очистить корзину", run);
         }
 
         // ---- note editor ----
@@ -397,7 +434,10 @@ ShellRoot {
             interval: 3000
             repeat: true
             running: win.visible && Qt.application.state === Qt.ApplicationActive
-            onTriggered: win.refresh(false)
+            onTriggered: {
+                win.refresh(false);
+                if (trashPop.opened) win.refreshTrash(true);
+            }
         }
         Connections {
             target: Qt.application
@@ -405,10 +445,10 @@ ShellRoot {
         }
         Component.onCompleted: { refresh(true); list.forceActiveFocus(); }
 
-        Shortcut { sequence: "Ctrl+F"; onActivated: { searchField.forceActiveFocus(); searchField.selectAll(); } }
-        Shortcut { sequence: "Ctrl+S"; enabled: win.editing; onActivated: win.saveEdit(null) }
-        Shortcut { sequence: "Alt+Left"; onActivated: win.goBack() }
-        Shortcut { sequence: "Alt+Up"; onActivated: win.goUp() }
+        Shortcut { sequence: "Ctrl+F"; enabled: !trashPop.opened; onActivated: { searchField.forceActiveFocus(); searchField.selectAll(); } }
+        Shortcut { sequence: "Ctrl+S"; enabled: win.editing && !trashPop.opened; onActivated: win.saveEdit(null) }
+        Shortcut { sequence: "Alt+Left"; enabled: !trashPop.opened; onActivated: win.goBack() }
+        Shortcut { sequence: "Alt+Up"; enabled: !trashPop.opened; onActivated: win.goUp() }
 
         // ---- small inline components ----
         component Btn: Rectangle {
@@ -901,13 +941,17 @@ ShellRoot {
                 }
 
                 // status line
-                Text {
+                RowLayout {
                     Layout.fillWidth: true
-                    text: win.statusText !== "" ? win.statusText : (rows.count + " элем.")
-                    elide: Text.ElideRight
-                    color: win.statusError ? pal.red : pal.dim
-                    font.family: pal.font
-                    font.pixelSize: 12
+                    Text {
+                        Layout.fillWidth: true
+                        text: win.statusText !== "" ? win.statusText : (rows.count + " элем.")
+                        elide: Text.ElideRight
+                        color: win.statusError ? pal.red : pal.dim
+                        font.family: pal.font
+                        font.pixelSize: 12
+                    }
+                    Btn { label: "Корзина"; onClicked: trashPop.open() }
                 }
             }
 
@@ -952,6 +996,96 @@ ShellRoot {
             onClosed: list.forceActiveFocus()
         }
 
+        Popup {
+            id: trashPop
+            parent: Overlay.overlay
+            anchors.centerIn: parent
+            modal: true
+            focus: true
+            padding: 14
+            width: Math.min(740, win.width - 36)
+            height: Math.min(520, win.height - 36)
+            property string errorText: ""
+            background: Rectangle { color: pal.surface0; radius: 12; border.width: 1; border.color: pal.accent }
+            onOpened: {
+                errorText = "";
+                win.refreshTrash(false);
+            }
+            onClosed: list.forceActiveFocus()
+            contentItem: ColumnLayout {
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Корзина"
+                        color: pal.text
+                        font.family: pal.font
+                        font.pixelSize: 16
+                        font.bold: true
+                    }
+                    Btn {
+                        label: "Очистить корзину"
+                        danger: true
+                        enabled: trashList.count > 0
+                        onClicked: win.trashAction(null, "empty")
+                    }
+                    Btn { label: "Закрыть"; onClicked: trashPop.close() }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    visible: text !== ""
+                    text: trashPop.errorText || (win.trashItems === null ? "Загрузка…" : (trashList.count ? "" : "Корзина пуста"))
+                    color: trashPop.errorText ? pal.red : pal.dim
+                    font.family: pal.font
+                    font.pixelSize: 13
+                }
+                ListView {
+                    id: trashList
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    model: win.trashItems || []
+                    spacing: 4
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: RowLayout {
+                        id: trashRow
+                        required property var modelData
+                        readonly property var icon: win.iconFor(modelData.kind, win.trashName(modelData))
+                        width: trashList.width - 12
+                        spacing: 8
+                        Item { Layout.preferredWidth: Math.min(trashRow.modelData.depth, 6) * 14 }
+                        Text { text: trashRow.icon.g; color: trashRow.icon.c; font.family: pal.icons; font.pixelSize: 17 }
+                        Text {
+                            Layout.fillWidth: true
+                            text: win.trashName(trashRow.modelData)
+                            color: pal.text
+                            font.family: pal.font
+                            font.pixelSize: 13
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            visible: trashRow.modelData.trashed > 0
+                            text: win.fmtDate(trashRow.modelData.trashed)
+                            color: pal.dim
+                            font.family: pal.font
+                            font.pixelSize: 11
+                        }
+                        Btn {
+                            visible: trashRow.modelData.trashed > 0
+                            label: "Восстановить"
+                            onClicked: win.trashAction(trashRow.modelData, "restore")
+                        }
+                        Btn {
+                            visible: trashRow.modelData.trashed > 0
+                            label: "Удалить навсегда"
+                            danger: true
+                            onClicked: win.trashAction(trashRow.modelData, "purge")
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- delete confirmation ----
         Popup {
             id: confirmPop
@@ -960,9 +1094,14 @@ ShellRoot {
             modal: true
             padding: 18
             width: 380
-            readonly property var target: win.itemMap[win.deleteId] || null
+            property string message: ""
+            property string label: ""
+            property var action: null
             background: Rectangle { color: pal.surface0; radius: 12; border.width: 1; border.color: pal.accent }
-            onClosed: { win.deleteId = ""; list.forceActiveFocus(); }
+            onClosed: {
+                if (trashPop.opened) trashList.forceActiveFocus();
+                else list.forceActiveFocus();
+            }
             contentItem: ColumnLayout {
                 spacing: 14
                 Text {
@@ -971,15 +1110,21 @@ ShellRoot {
                     color: pal.text
                     font.family: pal.font
                     font.pixelSize: 14
-                    text: !confirmPop.target ? "" : (confirmPop.target.kind === "folder"
-                        ? "Удалить папку «" + confirmPop.target.name + "» вместе со всем содержимым?\nВложенные папки, заметки и файлы тоже будут удалены."
-                        : "Удалить «" + confirmPop.target.name + "»?")
+                    text: confirmPop.message
                 }
                 RowLayout {
                     Layout.alignment: Qt.AlignRight
                     spacing: 8
                     Btn { id: cancelBtn; label: "Отмена"; onClicked: confirmPop.close() }
-                    Btn { label: "Удалить"; danger: true; primary: true; onClicked: win.doDelete() }
+                    Btn {
+                        label: confirmPop.label
+                        danger: true
+                        primary: true
+                        onClicked: {
+                            confirmPop.close();
+                            confirmPop.action();
+                        }
+                    }
                 }
             }
             onOpened: cancelBtn.forceActiveFocus()

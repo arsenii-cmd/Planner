@@ -5,6 +5,7 @@ import '../db.dart';
 import '../files.dart';
 import '../models.dart';
 import '../theme.dart';
+import 'trash_screen.dart';
 
 void _toast(BuildContext context, String text) {
   ScaffoldMessenger.of(context)
@@ -85,11 +86,6 @@ Future<void> _convert(BuildContext context, Item f) async {
 /// «PDF» action for the Cloud menu.
 Future<void> convertFileItem(BuildContext context, Item f) => _convert(context, f);
 
-Future<void> deleteFileItem(Item f) async {
-  await LocalDb.instance.remove(f);
-  await FileService.instance.dropLocal(f);
-}
-
 /// One file row: icon by type, name, size. Tap opens, long-press / menu = actions.
 class FileTile extends StatelessWidget {
   const FileTile({super.key, required this.file, this.card = false});
@@ -137,7 +133,9 @@ class FileTile extends StatelessWidget {
             ],
           ),
         );
-        if (ok == true) await deleteFileItem(file);
+        if (ok == true && context.mounted) {
+          await moveToTrash(ScaffoldMessenger.of(context), [file.id]);
+        }
     }
   }
 

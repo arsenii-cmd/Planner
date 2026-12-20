@@ -3,11 +3,13 @@ import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
 
 import '../db.dart';
+import '../files.dart';
 import '../models.dart';
 import '../move.dart';
 import '../reminders.dart';
 import '../theme.dart';
 import 'attachments.dart';
+import 'trash_screen.dart';
 
 Future<void> openEditor(BuildContext context, Item item, {bool isNew = false}) {
   return Navigator.of(context)
@@ -81,11 +83,7 @@ class _EditScreenState extends State<EditScreen> {
   void dispose() {
     // A new task/event closed without saving: drop the files attached to it meanwhile.
     if (widget.isNew && !_saved) {
-      LocalDb.instance.files(widget.item.id).then((fs) async {
-        for (final f in fs) {
-          await deleteFileItem(f);
-        }
-      });
+      LocalDb.instance.sweepOrphans(widget.item.id).then(FileService.instance.dropLocal);
     }
     _title.dispose();
     _body.dispose();
@@ -180,7 +178,7 @@ class _EditScreenState extends State<EditScreen> {
       ..title = title
       ..body = body
       ..remind = _kind == ItemKind.event && r.start != null ? _remind : null;
-    final out = moveItems(
+    final (out, surplus) = moveItems(
       item: item,
       origDate: origDate,
       series: series,
@@ -197,13 +195,9 @@ class _EditScreenState extends State<EditScreen> {
       snap();
       return;
     }
-    await LocalDb.instance.saveAll([...out, for (final d in toRemove) d..deleted = true]);
-    _announce(messenger, toRemove.length);
+    await moveToTrash(messenger, [...surplus, for (final d in toRemove) d.id], save: out);
+    _saved = true;
     nav.pop();
-  }
-
-  void _announce(ScaffoldMessengerState m, int removed) {
-    if (removed > 0) m.showSnackBar(SnackBar(content: Text('Убрано наложений: $removed')));
   }
 
   static String _dupeLine(Item d) =>
@@ -266,9 +260,7 @@ class _EditScreenState extends State<EditScreen> {
       ),
     );
     if (remove != true) return;
-    final n = _overlaps.length;
-    await LocalDb.instance.saveAll([for (final d in _overlaps) d..deleted = true]);
-    _announce(messenger, n);
+    await moveToTrash(messenger, _overlaps.map((d) => d.id));
     await _loadOverlaps();
   }
 
@@ -316,8 +308,7 @@ class _EditScreenState extends State<EditScreen> {
         it.series = null;
         return;
       }
-      await LocalDb.instance.saveAll([...all, for (final d in toRemove) d..deleted = true]);
-      _announce(messenger, toRemove.length);
+      await moveToTrash(messenger, toRemove.map((d) => d.id), save: all);
     } else if (!widget.isNew && it.series != null) {
       final scope = await _askScope('Изменить');
       if (scope == null) return;
@@ -339,8 +330,7 @@ class _EditScreenState extends State<EditScreen> {
         final dupes = await LocalDb.instance.findDuplicates(all);
         final toRemove = dupes.isEmpty ? <Item>[] : await _confirmDupes(dupes);
         if (toRemove == null) return;
-        await LocalDb.instance.saveAll([...all, for (final d in toRemove) d..deleted = true]);
-        _announce(messenger, toRemove.length);
+        await moveToTrash(messenger, toRemove.map((d) => d.id), save: all);
       }
     } else {
       await LocalDb.instance.save(it);
@@ -354,15 +344,16 @@ class _EditScreenState extends State<EditScreen> {
       Navigator.pop(context);
       return;
     }
+    final messenger = ScaffoldMessenger.of(context);
     final series = widget.item.series;
     if (series != null) {
       final scope = await _askScope('Удалить');
       if (scope == null) return;
       if (scope == _Scope.one) {
-        await LocalDb.instance.remove(widget.item);
+        await moveToTrash(messenger, [widget.item.id]);
       } else {
         final all = await LocalDb.instance.seriesItems(series);
-        await LocalDb.instance.saveAll([for (final o in all) o..deleted = true]);
+        await moveToTrash(messenger, all.map((o) => o.id));
       }
       if (mounted) Navigator.pop(context);
       return;
@@ -378,7 +369,7 @@ class _EditScreenState extends State<EditScreen> {
       ),
     );
     if (ok != true) return;
-    await LocalDb.instance.remove(widget.item);
+    await moveToTrash(messenger, [widget.item.id]);
     if (mounted) Navigator.pop(context);
   }
 

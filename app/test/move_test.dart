@@ -13,7 +13,8 @@ void main() {
 
   test('non-series move without repeat', () {
     final a = ev('a', '2026-10-01');
-    final r = moveItems(item: a, origDate: '2026-10-01', series: [], newDate: '2026-10-05', start: '12:00', end: '13:00');
+    final (r, trash) = moveItems(item: a, origDate: '2026-10-01', series: [], newDate: '2026-10-05', start: '12:00', end: '13:00');
+    expect(trash, isEmpty);
     expect(r.length, 1);
     expect(r.first.date, '2026-10-05');
     expect(r.first.startTime, '12:00');
@@ -23,7 +24,7 @@ void main() {
   test('non-series becomes repeating', () {
     var k = 0;
     final a = ev('a', '2026-10-01');
-    final r = moveItems(
+    final (r, _) = moveItems(
         item: a, origDate: '2026-10-01', series: [], newDate: '2026-10-05', unit: RepeatUnit.week, count: 3, newId: () => 'n${k++}');
     expect(r.map((e) => e.date), ['2026-10-05', '2026-10-12', '2026-10-19']);
     expect(r.first.id, 'a');
@@ -32,7 +33,8 @@ void main() {
 
   test('only this keeps series', () {
     final s = [ev('a', '2026-10-01', series: 'S'), ev('b', '2026-10-08', series: 'S')];
-    final r = moveItems(item: s[1], origDate: '2026-10-08', series: s, newDate: '2026-10-09', onlyThis: true);
+    final (r, trash) = moveItems(item: s[1], origDate: '2026-10-08', series: s, newDate: '2026-10-09', onlyThis: true);
+    expect(trash, isEmpty);
     expect(r.length, 1);
     expect(r.first.series, 'S');
     expect(r.first.date, '2026-10-09');
@@ -46,15 +48,15 @@ void main() {
       ev('c', '2026-10-15', series: 'S'),
       ev('d', '2026-10-22', series: 'S'),
     ];
-    final shrink = moveItems(
+    final (shrink, trash) = moveItems(
         item: s[1], origDate: '2026-10-08', series: s, newDate: '2026-10-09', unit: RepeatUnit.week, count: 2);
-    expect(shrink.where((e) => e.deleted).map((e) => e.id), ['d']);
+    expect(trash, ['d']);
     expect(shrink.first.done, isTrue);
     expect(shrink[1].id, 'c');
     expect(shrink[1].date, '2026-10-16');
 
     final s2 = [ev('a', '2026-10-01', series: 'S'), ev('b', '2026-10-08', series: 'S')];
-    final grow = moveItems(
+    final (grow, _) = moveItems(
         item: s2[0], origDate: '2026-10-01', series: s2, newDate: '2026-10-01', unit: RepeatUnit.day, count: 4, newId: () => 'n${k++}');
     expect(grow.map((e) => e.date), ['2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04']);
     expect(grow[2].done, isFalse);
@@ -63,11 +65,11 @@ void main() {
 
   test('single remaining occurrence loses series', () {
     final s = [ev('a', '2026-10-01', series: 'S'), ev('b', '2026-10-08', series: 'S')];
-    final r = moveItems(item: s[0], origDate: '2026-10-01', series: s, newDate: '2026-10-02');
+    final (r, trash) = moveItems(item: s[0], origDate: '2026-10-01', series: s, newDate: '2026-10-02');
     expect(r.first.series, isNull);
-    expect(r.last.deleted, isTrue);
+    expect(trash, ['b']);
     final s3 = [ev('a', '2026-10-01', series: 'S'), ev('b', '2026-10-08', series: 'S')];
-    final r3 = moveItems(item: s3[1], origDate: '2026-10-08', series: s3, newDate: '2026-10-09');
+    final (r3, _) = moveItems(item: s3[1], origDate: '2026-10-08', series: s3, newDate: '2026-10-09');
     expect(r3.first.series, 'S');
   });
 

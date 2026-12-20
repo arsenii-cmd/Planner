@@ -8,6 +8,7 @@ import '../models.dart';
 import '../theme.dart';
 import 'attachments.dart';
 import 'note_editor.dart';
+import 'trash_screen.dart';
 
 /// «Облако»: folders, files and notes (shown as `<title>.md`) of one folder.
 class CloudScreen extends StatefulWidget {
@@ -82,6 +83,14 @@ class _CloudScreenState extends State<CloudScreen> {
                     label: 'Загрузить файл',
                     onTap: () => pickAndAttach(context, folder?.id),
                   ),
+                  if (folder == null)
+                    _HeaderAction(
+                      icon: Icons.delete_outline_rounded,
+                      label: 'Корзина',
+                      onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                        builder: (_) => const TrashScreen(),
+                      )),
+                    ),
                 ],
               ),
               const SizedBox(height: 12),
@@ -204,9 +213,11 @@ class _FolderTile extends StatelessWidget {
     final ok = await _confirm(
       context,
       'Удалить папку «${folder.title}»?',
-      'Вместе с ней удалятся все заметки, файлы и папки внутри.',
+      'Папка и всё её содержимое переместятся в корзину.',
     );
-    if (ok == true) await LocalDb.instance.remove(folder); // cascades to children
+    if (ok == true && context.mounted) {
+      await moveToTrash(ScaffoldMessenger.of(context), [folder.id]);
+    }
   }
 
   @override
@@ -306,12 +317,8 @@ class _EntryTile extends StatelessWidget {
         }
         await LocalDb.instance.save(item);
       case 'del':
-        if (await _confirm(context, 'Удалить «${entryName(item)}»?') == true) {
-          if (_isNote) {
-            await LocalDb.instance.remove(item);
-          } else {
-            await deleteFileItem(item);
-          }
+        if (await _confirm(context, 'Удалить «${entryName(item)}»?') == true && context.mounted) {
+          await moveToTrash(ScaffoldMessenger.of(context), [item.id]);
         }
     }
   }

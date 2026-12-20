@@ -9,7 +9,7 @@ import 'crypto.dart';
 
 /// Fields folded into the encrypted "blob" for cloud sync - kept in exact sync with
 /// BLOB_FIELDS in server/plannerd.py.
-const _kBlobFields = ['title', 'body', 'date', 'start_time', 'end_time', 'done', 'color', 'remind', 'series', 'parent', 'meta'];
+const _kBlobFields = ['title', 'body', 'date', 'start_time', 'end_time', 'done', 'color', 'remind', 'series', 'parent', 'meta', 'trashed'];
 
 /// Device id sent to the laptop. Conflicts are resolved by (updatedAt, device),
 /// so it must match what the server compares against.
@@ -61,6 +61,7 @@ class Item {
     this.uploaded = true,
     int? updatedAt,
     this.deleted = false,
+    this.trashed = 0,
     String? device,
   })  : id = id ?? const Uuid().v4(),
         updatedAt = updatedAt ?? DateTime.now().millisecondsSinceEpoch,
@@ -83,6 +84,8 @@ class Item {
   bool uploaded; // local-only: file content is on the server
   int updatedAt;
   bool deleted;
+  int trashed; // epoch milliseconds, or 0 when outside the trash
+  bool get hidden => deleted || trashed > 0;
   String device;
 
   /// What lists show: the title, or the first line of the body when the title is empty.
@@ -104,7 +107,7 @@ class Item {
   int get fileSize => (meta?['size'] as num?)?.toInt() ?? 0;
 
   void touch() {
-    updatedAt = DateTime.now().millisecondsSinceEpoch;
+    updatedAt = max(DateTime.now().millisecondsSinceEpoch, updatedAt + 1);
     device = kDevice;
   }
 
@@ -126,6 +129,7 @@ class Item {
         uploaded: j['uploaded'] == null || j['uploaded'] == true || j['uploaded'] == 1,
         updatedAt: (j['updated_at'] as num).toInt(),
         deleted: j['deleted'] == true || j['deleted'] == 1,
+        trashed: (j['trashed'] as num?)?.toInt() ?? 0,
         device: (j['device'] ?? '') as String,
       );
 
@@ -145,6 +149,7 @@ class Item {
         'meta': meta == null ? null : jsonEncode(meta),
         'updated_at': updatedAt,
         'deleted': deleted,
+        'trashed': trashed,
         'device': device,
       };
 
@@ -195,6 +200,7 @@ class Item {
         'uploaded': uploaded ? 1 : 0,
         'updated_at': updatedAt,
         'deleted': deleted ? 1 : 0,
+        'trashed': trashed,
         'device': device,
         'dirty': dirty ? 1 : 0,
       };
@@ -217,6 +223,7 @@ class Item {
         series: series ?? this.series,
         updatedAt: updatedAt,
         deleted: deleted,
+        trashed: trashed,
         device: device,
       );
 

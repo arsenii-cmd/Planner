@@ -73,7 +73,7 @@ void main() {
     expect(a.parent, isNull);
     await Future.wait([ensureInbox(db), ensureInbox(db)]);
     expect((await db.folderContents(null)).where((i) => i.id == 'inbox').length, 1);
-    await db.remove(a);
+    await db.save(a..deleted = true);
     expect((await db.get('inbox'))!.deleted, isTrue);
     await ensureInbox(db);
     expect((await db.get('inbox'))!.deleted, isFalse);

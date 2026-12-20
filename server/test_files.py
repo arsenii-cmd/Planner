@@ -47,7 +47,7 @@ class Base:
         plannerd.DATA_DIR = Path(cls.tmp) / "data" / "planner"
         plannerd.CONFIG_DIR = Path(cls.tmp) / "config" / "planner"
         plannerd.Handler.config = {"token": TOKEN, "name": "test"}
-        plannerd.Handler.store = plannerd.Store(plannerd.DATA_DIR / "planner.db")
+        plannerd.Handler.store = plannerd.Store(plannerd.DATA_DIR / "planner.db", opaque=cls.server_mode)
         plannerd.Handler.trust_loopback = not cls.server_mode
         plannerd.Handler.require_blob = cls.server_mode
         plannerd.Handler.timeout = 20
@@ -103,6 +103,7 @@ class Base:
         else:
             self.assertEqual(got["f-rt"]["parent"], "folder1")
             self.assertEqual(got["f-rt"]["meta"], meta)
+            self.assertEqual(got["f-rt"]["trashed"], 0)
             # dict meta is serialised
             out = self.sync([self.item(id="f-rt2", kind="file", title="b", meta={"size": 1})])
             self.assertEqual(json.loads([c for c in out["changes"] if c["id"] == "f-rt2"][0]["meta"]), {"size": 1})
@@ -215,7 +216,7 @@ class Migration(unittest.TestCase):
             db.close()
             store = plannerd.Store(path)
             cols = {r[1] for r in store.db.execute("PRAGMA table_info(items)")}
-            self.assertTrue({"parent", "meta", "blob", "series"} <= cols)
+            self.assertTrue({"parent", "meta", "blob", "series", "trashed"} <= cols)
             store.db.close()
         finally:
             shutil.rmtree(d, ignore_errors=True)

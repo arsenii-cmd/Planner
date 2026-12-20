@@ -25,9 +25,9 @@ int occurrencesFrom(List<Item> series, Item item) =>
 
 /// Rebuilds the series from [item] onward (or just moves [item] when [onlyThis]).
 /// [item] carries the edited title/body/remind and its ORIGINAL date in [origDate];
-/// [series] is the stored series (non-deleted, ordered by date; empty for a one-off).
-/// Returns every item that has to be saved (moved, created and soft-deleted ones).
-List<Item> moveItems({
+/// [series] is the visible series (ordered by date; empty for a one-off).
+/// Returns the occurrences to save and the surplus occurrences to move to trash.
+(List<Item>, List<String>) moveItems({
   required Item item,
   required String origDate,
   required List<Item> series,
@@ -49,7 +49,7 @@ List<Item> moveItems({
 
   if (onlyThis && item.series != null) {
     place(item, newDate);
-    return [item];
+    return ([item], []);
   }
 
   final n = unit == null ? 1 : count < 1 ? 1 : count;
@@ -80,10 +80,7 @@ List<Item> moveItems({
     o.series = seriesId;
     out.add(o);
   }
-  for (var i = n; i < tail.length; i++) {
-    out.add(tail[i]..deleted = true);
-  }
-  return out;
+  return (out, [for (var i = n; i < tail.length; i++) tail[i].id]);
 }
 
 String _norm(String t) => t.trim().toLowerCase().split(RegExp(r'\s+')).join(' ');
@@ -91,13 +88,13 @@ String _norm(String t) => t.trim().toLowerCase().split(RegExp(r'\s+')).join(' ')
 /// Events from [candidates] that duplicate [placed] series occurrences: same date and
 /// normalised title, not done, not deleted, and not part of the same series.
 List<Item> duplicatesOf(List<Item> placed, List<Item> candidates) {
-  final live = placed.where((o) => !o.deleted && o.series != null && o.date != null).toList();
+  final live = placed.where((o) => !o.hidden && o.series != null && o.date != null).toList();
   final seriesIds = {for (final o in live) o.series};
   final keys = {for (final o in live) '${o.date}|${_norm(o.title)}'};
   return [
     for (final c in candidates)
       if (c.kind == ItemKind.event &&
-          !c.deleted &&
+          !c.hidden &&
           !c.done &&
           c.date != null &&
           !seriesIds.contains(c.series) &&

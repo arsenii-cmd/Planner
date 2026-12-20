@@ -62,7 +62,7 @@ Future<void> widgetInteraction(Uri? uri) async {
   if (uri?.host != 'toggle') return;
   final id = uri!.queryParameters['id'];
   if (id == null) return;
-  final item = await LocalDb.instance.get(id);
+  final item = await LocalDb.instance.getVisible(id);
   if (item == null) return;
   item.done = !item.done;
   await LocalDb.instance.save(item);

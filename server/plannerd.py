@@ -11,6 +11,8 @@ plain HTTP on 127.0.0.1:<local_port> for the Serpantinum panel):
     optional "repeat": {"unit": "day"|"week"|"month", "count": N} creates a series
   POST /api/items/<id>/delete
   POST /api/series/<series>/delete
+  GET  /api/trash                     -> {"items": [...]} (panel only)
+  POST /api/trash/<id>/move|restore|purge, POST /api/trash/empty (panel only)
   POST /api/quick          {"text", "date"?} -> parse Russian free text ("завтра 18:00 занятие"), create it
   PUT/GET/HEAD /api/files/<id>       -> attachment bytes (<= 100 MB, DATA_DIR/files/<id>)
   POST /api/convert?to=pdf            -> document/sheet/slides/image/text bytes in, PDF out (soffice, in /dev/shm)
@@ -105,7 +107,7 @@ FIELDS = ("id", "kind", "title", "body", "date", "start_time", "end_time",
 
 # Fields folded into the encrypted "blob" for cloud sync; the server (and anyone who only
 # has the cleartext columns) never sees these for a cloud-mode item.
-BLOB_FIELDS = ("title", "body", "date", "start_time", "end_time", "done", "color", "remind", "series", "parent", "meta")
+BLOB_FIELDS = ("title", "body", "date", "start_time", "end_time", "done", "color", "remind", "series", "parent", "meta", "trashed")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -137,6 +139,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 
 MAX_REPEAT = {"day": 366, "week": 52, "month": 24}
+TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 
 
 def shift_date(date_str, unit, steps):
@@ -189,7 +192,7 @@ def save_config(cfg):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, opaque=False):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -201,6 +204,8 @@ class Store:
                           ("uploaded", "INTEGER NOT NULL DEFAULT 1")):  # older databases
             if col not in cols:
                 self.db.execute("ALTER TABLE items ADD COLUMN %s %s" % (col, decl))
+        if not opaque and "trashed" not in cols:
+            self.db.execute("ALTER TABLE items ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0")
         self.db.commit()
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)  # notified after every write (GET /api/wait)
@@ -231,6 +236,8 @@ class Store:
         d = {k: row[k] for k in FIELDS}
         d["done"] = bool(d["done"])
         d["deleted"] = bool(d["deleted"])
+        if d["blob"] is None and "trashed" in row.keys():
+            d["trashed"] = row["trashed"]
         return d
 
     @staticmethod
@@ -245,7 +252,8 @@ class Store:
         # BLOB_FIELDS) only inside the encrypted "blob"; this server never decrypts it,
         # so the cleartext columns stay at harmless defaults for such a row.
         if blob is not None:
-            item = {f: ("" if f in ("title", "body") else (0 if f == "done" else None)) for f in BLOB_FIELDS}
+            item = {f: ("" if f in ("title", "body") else (0 if f == "done" else None))
+                    for f in BLOB_FIELDS if f != "trashed"}
         else:
             item = {
                 "title": str(raw.get("title") or "")[:500],
@@ -259,6 +267,7 @@ class Store:
                 "series": str(raw["series"]) if raw.get("series") else None,
                 "parent": str(raw["parent"])[:64] if raw.get("parent") else None,
                 "meta": Store._meta(raw.get("meta")),
+                "trashed": max(0, int(raw.get("trashed") or 0)),
             }
         item.update({
             "id": str(raw.get("id") or uuid.uuid4()),
@@ -334,12 +343,25 @@ class Store:
         with self.lock, self.db:
             self.db.execute("UPDATE items SET uploaded = 1 WHERE id = ?", (file_id,))
 
+    def visible(self, item):
+        seen = set()
+        with self.lock:
+            while item:
+                if item["deleted"] or item.get("trashed") or item["id"] in seen:
+                    return False
+                seen.add(item["id"])
+                item = self.get(item["parent"]) if item["parent"] is not None else None
+        return True
+
     def children(self, parent):
         with self.lock:
-            return [self._row(row) for row in self.db.execute(
+            rows = [self._row(row) for row in self.db.execute(
                 "SELECT * FROM items WHERE parent IS ? AND deleted = 0 ORDER BY updated_at DESC",
                 (parent,),
             )]
+            if parent is not None and not self.visible(self.get(parent)):
+                return []
+            return [item for item in rows if not item.get("trashed")]
 
     def require_parent(self, parent, kinds):
         if parent is None:
@@ -347,8 +369,51 @@ class Store:
         if parent == INBOX_ID and "folder" in kinds:
             ensure_inbox(self)
         item = self.get(parent)
-        if not item or item["deleted"] or item["kind"] not in kinds:
+        if not item or item["kind"] not in kinds or not self.visible(item):
             raise PanelError(404, "Папка или запись не найдена")
+
+    def trash_contents(self):
+        """Rows in display order, with children grouped under their trashed ancestor."""
+        with self.lock:
+            rows = [self._row(row) for row in self.db.execute("""
+                WITH RECURSIVE contents(id) AS (
+                    SELECT id FROM items WHERE deleted = 0 AND trashed > 0
+                    UNION
+                    SELECT i.id FROM items i JOIN contents c ON i.parent = c.id WHERE i.deleted = 0
+                )
+                SELECT items.* FROM items JOIN contents USING (id)
+                ORDER BY trashed DESC, updated_at DESC
+            """)]
+        ids = {item["id"] for item in rows}
+        children = {}
+        for item in rows:
+            children.setdefault(item["parent"], []).append(item)
+        pending = [(item, 0) for item in reversed(rows) if item["parent"] not in ids]
+        result = []
+        while pending:
+            item, depth = pending.pop()
+            result.append(dict(item, depth=depth))
+            pending.extend((child, depth + 1) for child in reversed(children.get(item["id"], ())))
+        return result
+
+    def set_trashed(self, item, trashed):
+        parent = item["parent"]
+        if not trashed and parent is not None and item["kind"] in ("note", "file", "folder"):
+            container = self.get(parent)
+            allowed = ("folder", "task", "event") if item["kind"] == "file" else ("folder",)
+            if not container or container["kind"] not in allowed or not self.visible(container):
+                parent = None
+        return self.upsert(dict(item, parent=parent, trashed=trashed, device="laptop",
+                                updated_at=max(now_ms(), item["updated_at"] + 1)))
+
+    def purge_trash(self, before=None):
+        with self.lock:
+            sql = "SELECT * FROM items WHERE deleted = 0 AND trashed > 0"
+            args = ()
+            if before is not None:
+                sql += " AND trashed < ?"
+                args = (before,)
+            return self.delete_tree([self._row(row) for row in self.db.execute(sql, args)], cascade=True)
 
     def delete_tree(self, roots, cascade):
         with self.lock:
@@ -361,7 +426,9 @@ class Store:
                     continue
                 seen[item_id] = item
                 if cascade:
-                    pending.extend(self.children(item_id))
+                    pending.extend(self._row(row) for row in self.db.execute(
+                        "SELECT * FROM items WHERE parent = ?", (item_id,),
+                    ))
             seq = self._next_seq()
             with self.db:
                 for item in seen.values():
@@ -375,8 +442,10 @@ class Store:
                     seq += 1
             for item in seen.values():
                 self._drop_content(dict(item, deleted=True))
-            self.cond.notify_all()
-            return len(seen)
+            count = sum(not item["deleted"] for item in seen.values())
+            if count:
+                self.cond.notify_all()
+            return count
 
     def dirty(self):
         """Local rows not yet pushed to the cloud."""
@@ -409,7 +478,7 @@ class Store:
             args += kinds
         q += " ORDER BY date, COALESCE(start_time, '99:99'), updated_at"
         with self.lock:
-            rows = [self._row(r) for r in self.db.execute(q, args)]
+            rows = [item for r in self.db.execute(q, args) if self.visible(item := self._row(r))]
         if text:
             # in Python: SQLite's LIKE/lower() ignore case only for ASCII, not Cyrillic
             needle = text.casefold()
@@ -421,7 +490,7 @@ class Store:
             rows = self.db.execute(
                 "SELECT * FROM items WHERE deleted = 0 AND kind = 'note' ORDER BY updated_at DESC"
             )
-            return [self._row(r) for r in rows]
+            return [item for r in rows if self.visible(item := self._row(r))]
 
     def create(self, item, repeat=None):
         """Store a new item; repeat={"unit","count"} makes a series of count occurrences."""
@@ -445,13 +514,13 @@ class Store:
         """Unfinished one-off tasks from past days move to today. Returns how many moved."""
         with self.lock:
             rows = self.db.execute(
-                "SELECT * FROM items WHERE kind = 'task' AND deleted = 0 AND done = 0 "
+                "SELECT * FROM items WHERE kind = 'task' AND deleted = 0 AND trashed = 0 AND done = 0 "
                 "AND series IS NULL AND date < ?", (today,)).fetchall()
-        stamp = now_ms()
-        for r in rows:
-            it = self._row(r)
-            it.update(date=today, updated_at=stamp, device="laptop")
-            self.upsert(Store.normalize(it, "laptop"))
+            stamp = now_ms()
+            for r in rows:
+                it = self._row(r)
+                it.update(date=today, updated_at=max(stamp, it["updated_at"] + 1), device="laptop")
+                self.upsert(Store.normalize(it, "laptop"))
         return len(rows)
 
     def series_items(self, series):
@@ -725,7 +794,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200 if result["ok"] else 502, result)
         try:
             panel_endpoint = (
-                (method == "GET" and parts in (["api", "tree"], ["api", "attachments"]))
+                parts[:2] == ["api", "trash"]
+                or (method == "GET" and parts in (["api", "tree"], ["api", "attachments"]))
                 or (method == "POST" and parts in (["api", "folders"], ["api", "pick"], ["api", "pick-pdf"],
                                                    ["api", "import"]))
                 or (method == "POST" and len(parts) == 4 and parts[:2] == ["api", "files"]
@@ -797,7 +867,7 @@ class Handler(BaseHTTPRequestHandler):
                     count = self.store.delete_tree([cur], cascade=not self.require_blob)
                 result = {"ok": True}
                 if not self.require_blob:
-                    result["deleted"] = count
+                    result["deleted"] = max(1, count)
                 return self._send(200, result)
             if method == "POST" and parts == ["api", "sync"]:
                 body = self._json_body()
@@ -820,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def _panel(self, method, parts, qs):
+        if parts[1] == "trash":
+            return self._panel_trash(method, parts[2:])
         if method == "GET" and parts[1] == "files":
             return self._panel_file(parts[2], parts[3], qs)
         if method == "GET":
@@ -835,8 +907,11 @@ class Handler(BaseHTTPRequestHandler):
                     if folder_id in visited:
                         raise PanelError(409, "Цикл в пути папки")
                     visited.add(folder_id)
-                    self.store.require_parent(folder_id, ("folder",))
+                    if folder_id == INBOX_ID:
+                        ensure_inbox(self.store)
                     folder = self.store.get(folder_id)
+                    if not folder or folder["deleted"] or folder["trashed"] or folder["kind"] != "folder":
+                        raise PanelError(404, "Папка или запись не найдена")
                     path.append({"id": folder_id, "title": folder["title"]})
                     folder_id = folder["parent"]
                 children = self.store.children(parent)
@@ -931,6 +1006,31 @@ class Handler(BaseHTTPRequestHandler):
             raise PanelError(400, "Выберите обычный файл")
         return path
 
+    def _panel_trash(self, method, parts):
+        if method == "GET" and not parts:
+            return {"items": self.store.trash_contents()}
+        if method != "POST":
+            raise PanelError(404, "Действие корзины не найдено")
+        self._json_body()
+        if parts == ["empty"]:
+            return {"deleted": self.store.purge_trash()}
+        if len(parts) != 2 or parts[1] not in ("move", "restore", "purge"):
+            raise PanelError(404, "Действие корзины не найдено")
+        item_id, action = parts
+        with self.store.lock:
+            item = self.store.get(unquote(item_id))
+            if not item or item["deleted"] or item["id"] == INBOX_ID:
+                raise PanelError(404, "Запись не найдена")
+            if action == "move":
+                if not item["trashed"]:
+                    self.store.set_trashed(item, now_ms())
+            elif item["trashed"]:
+                if action == "restore":
+                    self.store.set_trashed(item, 0)
+                else:
+                    return {"deleted": self.store.delete_tree([item], cascade=True)}
+            return {"ok": True}
+
     @staticmethod
     def _note_name(note):
         return (note["title"] or "").strip() + ".md" if (note["title"] or "").strip() else "Без названия.md"
@@ -939,7 +1039,7 @@ class Handler(BaseHTTPRequestHandler):
         if not FILE_ID.fullmatch(note_id):
             raise ValueError("bad note id")
         note = self.store.get(note_id)
-        if not note or note["deleted"] or note["kind"] != "note":
+        if not note or note["kind"] != "note" or not self.store.visible(note):
             raise PanelError(404, "Заметка не найдена")
         name = safe_name(note["title"], "Без названия") + ".md"
         text = "# %s\n\n%s" % (note["title"] or "", note["body"] or "")
@@ -1006,7 +1106,7 @@ class Handler(BaseHTTPRequestHandler):
         if not FILE_ID.fullmatch(file_id):
             raise ValueError("bad file id")
         item = self.store.get(file_id)
-        if not item or item["deleted"] or item["kind"] != "file":
+        if not item or item["kind"] != "file" or not self.store.visible(item):
             raise PanelError(404, "Файл не найден")
         title = Path(item["title"]).name
         ext = Path(title).suffix.lower().lstrip(".")
@@ -1034,7 +1134,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with self.store.lock:
                     current = self.store.get(file_id)
-                    if not current or current["deleted"]:
+                    if not current or not self.store.visible(current):
                         raise PanelError(404, "Файл удалён")
                     if not path.is_file():
                         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1086,7 +1186,7 @@ class Handler(BaseHTTPRequestHandler):
                 pdf = convert_pdf(data, ext)
             with self.store.lock:
                 current = self.store.get(file_id)
-                if not current or current["deleted"]:
+                if not current or not self.store.visible(current):
                     raise PanelError(404, "Файл удалён")
                 return self._save_file(Path(title).stem + ".pdf", current["parent"], io.BytesIO(pdf))
         except OSError as exc:
@@ -1233,12 +1333,16 @@ class Reminder(threading.Thread):
         self.store = store
         self.notify = notify  # False on a headless server: only the daily task carry-over runs
         self.sent = set(json.loads(store.get_meta("reminded", "[]")))
+        self._purge_day = None
 
     SUMMARY_HOUR = 8
 
     def daily(self, now):
         """Once per day: move unfinished tasks to today, then the morning summary (until noon)."""
         today = now.strftime("%Y-%m-%d")
+        if self._purge_day != today:
+            self.store.purge_trash(int(now.timestamp() * 1000) - TRASH_RETENTION_MS)
+            self._purge_day = today
         if self.store.get_meta("carried") != today:
             moved = self.store.carry_over_tasks(today)
             self.store.set_meta("carried", today)
@@ -1379,7 +1483,7 @@ class CloudSync(threading.Thread):
             raise OSError("attachment upload pending: %d" % failed)
 
     def _to_wire(self, item):
-        blob = self.crypto.encrypt({f: item[f] for f in BLOB_FIELDS})
+        blob = self.crypto.encrypt({f: item.get(f) for f in BLOB_FIELDS})
         return {"id": item["id"], "kind": item["kind"], "updated_at": item["updated_at"],
                 "deleted": item["deleted"], "device": self.device, "blob": blob}
 
@@ -1404,7 +1508,7 @@ class CloudSync(threading.Thread):
         for w in pulled:
             item = Store.normalize(self._from_wire(w), "desktop")
             before = self.store.get(item["id"])
-            if self.store.upsert(item, dirty=False) and not before and not item["deleted"] \
+            if self.store.upsert(item, dirty=False) and not before and self.store.visible(item) \
                     and item["kind"] == "file" and item["device"] not in ("laptop", "desktop"):
                 fresh.append(item["id"])
         if fresh:
@@ -1453,7 +1557,7 @@ class CloudSync(threading.Thread):
                 return False
             seen.add(parent)
             node = self.store.get(parent)
-            if not node or node["deleted"] or node["kind"] != "folder":
+            if not node or node["deleted"] or node.get("trashed") or node["kind"] != "folder":
                 return False
             parent = node["parent"]
         return True
@@ -1468,7 +1572,7 @@ class CloudSync(threading.Thread):
         for file_id, state in todo.items():
             item = self.store.get(file_id)
             done = True
-            if item and not item["deleted"] and self._in_cloud_folder(item):
+            if item and self.store.visible(item) and self._in_cloud_folder(item):
                 path = DATA_DIR / "files" / file_id
                 size = (json.loads(item["meta"]) if item["meta"] else {}).get("size") or 0
                 if not path.is_file() and size <= PREFETCH_MAX:
@@ -1476,7 +1580,7 @@ class CloudSync(threading.Thread):
                         data = self.download_file(file_id, PREFETCH_MAX)
                         with self.store.lock:
                             cur = self.store.get(file_id)
-                            if cur and not cur["deleted"] and not path.is_file():
+                            if cur and self.store.visible(cur) and not path.is_file():
                                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                                 with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
                                     tmp.write(data)
@@ -1631,7 +1735,7 @@ class Advertiser(threading.Thread):
 def cmd_serve(args):
     cfg = load_config()
     Handler.config = cfg
-    Handler.store = Store(DATA_DIR / "planner.db")
+    Handler.store = Store(DATA_DIR / "planner.db", opaque=bool(args.server))
     if args.server:
         return serve_behind_proxy(args.server)
     if args.local_only:

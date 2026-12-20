@@ -181,7 +181,10 @@ class FileService {
     final f = File(p.join((await _dirFor(it.id)).path, _safeName(it.title)));
     await f.writeAsBytes(data, flush: true);
     it.localPath = f.path;
-    await LocalDb.instance.setLocalPath(it.id, f.path);
+    if (!await LocalDb.instance.setLocalPath(it.id, f.path)) {
+      await dropLocal([it]);
+      throw FileException('Файл удалён');
+    }
     return f.path;
   }
 
@@ -232,11 +235,15 @@ class FileService {
     }
   }
 
-  /// Removes the cached copy of a deleted file.
-  Future<void> dropLocal(Item it) async {
-    try {
-      final d = await _dirFor(it.id);
-      if (await d.exists()) await d.delete(recursive: true);
-    } catch (_) {}
+  /// Removes cached copies of permanently deleted files.
+  Future<void> dropLocal(Iterable<Item> items) async {
+    for (final it in items) {
+      if (it.kind != ItemKind.file || !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(it.id)) continue;
+      try {
+        final base = await getApplicationSupportDirectory();
+        final d = Directory(p.join(base.path, 'files', it.id));
+        if (await d.exists()) await d.delete(recursive: true);
+      } catch (_) {}
+    }
   }
 }

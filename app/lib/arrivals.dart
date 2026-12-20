@@ -20,12 +20,12 @@ Future<List<Item>> selectNewFiles(
   final byId = {for (final c in changes) c.id: c};
   final out = <Item>[];
   for (final c in changes) {
-    if (c.kind != ItemKind.file || c.deleted || c.device == device) continue;
+    if (c.kind != ItemKind.file || c.hidden || c.device == device) continue;
     if (await lookup(c.id) != null) continue; // already known: an update, not an arrival
     final parent = c.parent;
     if (parent != null && parent != 'inbox') {
       final pi = byId[parent] ?? await lookup(parent);
-      if (pi == null || pi.kind != ItemKind.folder) continue;
+      if (pi == null || pi.hidden || pi.kind != ItemKind.folder) continue;
     }
     out.add(c);
   }
@@ -43,18 +43,20 @@ Future<bool> onUnmetered() async {
 
 /// Prefetch (<= 20 MB, unmetered network only) and one notification for files that arrived.
 Future<void> handleArrivals(List<Item> fresh) async {
-  if (fresh.isEmpty) return;
-  final names = [for (final f in fresh) f.title];
-  final parents = {for (final f in fresh) f.parent ?? ''};
+  final visible = [for (final f in fresh) if (await LocalDb.instance.getVisible(f.id) != null) f];
+  if (visible.isEmpty) return;
+  final names = [for (final f in visible) f.title];
+  final parents = {for (final f in visible) f.parent ?? ''};
   unawaited(Reminders.notifyNewFiles(names, parents.length == 1 ? parents.first : ''));
   if (!await onUnmetered()) return;
-  for (final f in fresh) {
+  for (final f in visible) {
     if (f.fileSize > kPrefetchMax) continue;
     // The other device uploads right after adding the record: retry a few times on "not uploaded yet".
     for (final wait in const [0, 5, 15]) {
       if (wait > 0) await Future<void>.delayed(Duration(seconds: wait));
       try {
-        final cur = await LocalDb.instance.get(f.id) ?? f;
+        final cur = await LocalDb.instance.getVisible(f.id);
+        if (cur == null) break;
         await FileService.instance.ensureLocal(cur);
         break;
       } catch (e) {

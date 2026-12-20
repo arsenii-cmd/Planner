@@ -5,6 +5,7 @@ import '../cloud.dart';
 import '../db.dart';
 import '../models.dart';
 import '../theme.dart';
+import 'trash_screen.dart';
 
 /// Markdown editor for a note shown in the Cloud as `<title>.md`.
 /// The text is `# title\n\nbody`; it is saved on leaving the screen, on app pause and with the button.
@@ -62,6 +63,14 @@ class _NoteEditorState extends State<NoteEditor> with WidgetsBindingObserver {
     await LocalDb.instance.save(_note);
   }
 
+  Future<void> _delete() async {
+    final nav = Navigator.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    await _save();
+    await moveToTrash(messenger, [_note.id]);
+    if (mounted) nav.pop();
+  }
+
   @override
   Widget build(BuildContext context) {
     final name = noteFileName(
@@ -83,6 +92,12 @@ class _NoteEditorState extends State<NoteEditor> with WidgetsBindingObserver {
         appBar: AppBar(
           title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
           actions: [
+            if (_stored)
+              IconButton(
+                tooltip: 'Удалить',
+                icon: const Icon(Icons.delete_outline_rounded),
+                onPressed: _delete,
+              ),
             if (_preview)
               TextButton.icon(
                 onPressed: () => setState(() => _preview = false),

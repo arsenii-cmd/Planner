@@ -270,16 +270,18 @@ class SyncService extends ChangeNotifier {
   }
 
   Future<void> _sync() async {
-    if (pair == null) return;
-    if (!isCloud && pair!.fp == null) {
-      state = SyncState.error;
-      error = 'Связь теперь зашифрована — сопряги заново (plannerd pair)';
-      notifyListeners();
-      return;
-    }
-    state = SyncState.syncing;
-    notifyListeners();
     try {
+      final db = LocalDb.instance;
+      final cutoff = DateTime.now().subtract(const Duration(days: 30)).millisecondsSinceEpoch;
+      await FileService.instance.dropLocal(await db.purgeTrash(before: cutoff));
+      if (pair == null) return;
+      if (!isCloud && pair!.fp == null) {
+        state = SyncState.error;
+        error = 'Связь теперь зашифрована — сопряги заново (plannerd pair)';
+        return;
+      }
+      state = SyncState.syncing;
+      notifyListeners();
       String h;
       if (isCloud) {
         h = pair!.url!;
@@ -313,12 +315,13 @@ class SyncService extends ChangeNotifier {
           ? const <Item>[]
           : await selectNewFiles(changes, device: kDevice, lookup: LocalDb.instance.get);
       // Applying remote changes notifies listeners; don't let that trigger another sync.
-      LocalDb.instance.removeListener(_onLocalChange);
+      db.removeListener(_onLocalChange);
       try {
-        await LocalDb.instance.applyRemote(changes);
+        await FileService.instance.dropLocal(await db.applyRemote(changes));
       } finally {
-        LocalDb.instance.addListener(_onLocalChange);
+        db.addListener(_onLocalChange);
       }
+      await FileService.instance.dropLocal(await db.purgeTrash(before: cutoff));
 
       seq = (body['seq'] as num).toInt();
       lastSync = DateTime.now();

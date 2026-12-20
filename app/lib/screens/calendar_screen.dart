@@ -7,6 +7,7 @@ import '../db.dart';
 import '../models.dart';
 import '../theme.dart';
 import 'edit_screen.dart';
+import 'trash_screen.dart';
 
 class CalendarScreen extends StatefulWidget {
   const CalendarScreen({super.key});
@@ -118,24 +119,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   Future<void> _deleteWithUndo(Item item) async {
     HapticFeedback.mediumImpact();
-    // Children (attachments) are only deleted once the undo window has closed: a deleted file
-    // item makes the server drop the file content for good.
-    await LocalDb.instance.remove(item, cascade: false);
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
-    final bar = messenger.showSnackBar(SnackBar(
-        content: Text('«${item.displayTitle}» удалено'),
-        action: SnackBarAction(
-          label: 'Вернуть',
-          onPressed: () {
-            item.deleted = false;
-            LocalDb.instance.save(item);
-          },
-        ),
-    ));
-    bar.closed.then((reason) {
-      if (reason != SnackBarClosedReason.action) LocalDb.instance.cascadeDeleted(item.id);
-    });
+    await moveToTrash(ScaffoldMessenger.of(context), [item.id]);
   }
 
   @override

@@ -17,19 +17,26 @@ void main() {
     expect(() => crypto.decryptBytes(enc), throwsA(anything));
   });
 
-  test('wire round trip keeps parent/meta (cloud + LAN)', () async {
-    final it = Item(id: 'f1', kind: ItemKind.file, title: 'a.docx', parent: 'p1', meta: {'mime': 'x', 'size': 5});
+  test('wire round trip keeps parent, meta and trash timestamp (cloud + LAN)', () async {
+    final it = Item(id: 'f1', kind: ItemKind.file, title: 'a.docx', parent: 'p1',
+        trashed: 123, meta: {'mime': 'x', 'size': 5});
     for (final c in [crypto, null]) {
       final wire = await it.toWire(c);
       if (c != null) {
         expect(wire.containsKey('parent'), isFalse);
-        expect(wire['blob'], isNotNull);
+        expect(wire.containsKey('trashed'), isFalse);
+        final payload = await c.decryptField(wire['blob'] as String);
+        expect(payload['trashed'], 123);
+        payload.remove('trashed');
+        final legacy = {...wire, 'blob': await c.encryptField(payload)};
+        expect((await Item.fromWire(legacy, c)).trashed, 0);
       }
       final back = await Item.fromWire(wire, c);
       expect(back.kind, ItemKind.file);
       expect(back.parent, 'p1');
       expect(back.meta, {'mime': 'x', 'size': 5});
       expect(back.fileSize, 5);
+      expect(back.trashed, 123);
     }
     final row = Item.fromRow(it.toRow(dirty: true));
     expect(row.meta, {'mime': 'x', 'size': 5});
