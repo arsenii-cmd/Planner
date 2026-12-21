@@ -17,6 +17,27 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.arco.planner/files")
             .setMethodCallHandler { call, result ->
+                if (call.method == "isInstalled") {
+                    val pkg = call.argument<String>("package") ?: ""
+                    result.success(try {
+                        packageManager.getPackageInfo(pkg, 0); true
+                    } catch (e: Exception) { false })
+                    return@setMethodCallHandler
+                }
+                if (call.method == "shareToPackage") {
+                    try {
+                        shareToPackage(
+                            call.argument<String>("path")!!,
+                            call.argument<String>("name") ?: "file",
+                            call.argument<String>("mime") ?: "application/octet-stream",
+                            call.argument<String>("package")!!,
+                        )
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("share", e.message, null)
+                    }
+                    return@setMethodCallHandler
+                }
                 if (call.method != "saveToDownloads") {
                     result.notImplemented()
                     return@setMethodCallHandler
@@ -39,6 +60,24 @@ class MainActivity : FlutterActivity() {
                     }
                 }.start()
             }
+    }
+
+    /** Sends one file straight to [pkg] (ACTION_SEND) through a FileProvider content URI. */
+    private fun shareToPackage(path: String, name: String, mime: String, pkg: String) {
+        // Copy under the wanted display name so the receiver shows it.
+        val dir = File(cacheDir, "scanshare").also { it.mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val copy = File(dir, name.replace(Regex("[\\\\/:*?\"<>|]"), "_"))
+        File(path).copyTo(copy, overwrite = true)
+        val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.scanshare", copy)
+        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            setPackage(pkg)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = android.content.ClipData.newRawUri(name, uri)
+        }
+        startActivity(intent)
     }
 
     /** API 29+: MediaStore.Downloads (no storage permission). Older: app-specific external dir. */
