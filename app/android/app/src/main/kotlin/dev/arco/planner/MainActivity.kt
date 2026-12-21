@@ -1,8 +1,6 @@
 package dev.arco.planner
 
 import android.content.ContentValues
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -17,27 +15,6 @@ import java.io.FileInputStream
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.arco.planner/scanner")
-            .setMethodCallHandler { call, result ->
-                when (call.method) {
-                    "displayRotation" -> {
-                        @Suppress("DEPRECATION")
-                        val rotation = windowManager.defaultDisplay.rotation
-                        result.success(rotation)
-                    }
-                    "sensorAspect" -> {
-                        val id = call.argument<String>("cameraId")
-                        val aspect = runCatching {
-                            val manager = getSystemService(CameraManager::class.java)
-                            val size = manager?.getCameraCharacteristics(requireNotNull(id))
-                                ?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                            size?.let { it.width().toDouble() / it.height() }
-                        }.getOrNull()
-                        result.success(aspect)
-                    }
-                    else -> result.notImplemented()
-                }
-            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.arco.planner/files")
             .setMethodCallHandler { call, result ->
                 if (call.method != "saveToDownloads") {

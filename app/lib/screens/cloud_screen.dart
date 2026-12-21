@@ -5,7 +5,7 @@ import '../cloud.dart';
 import '../db.dart';
 import '../files.dart';
 import '../models.dart';
-import '../scan/scan_screen.dart';
+import '../scan/mlkit_scan.dart';
 import '../theme.dart';
 import 'attachments.dart';
 import 'note_editor.dart';
