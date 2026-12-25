@@ -316,8 +316,11 @@ class SyncService extends ChangeNotifier {
           : await selectNewFiles(changes, device: kDevice, lookup: LocalDb.instance.get);
       // Applying remote changes notifies listeners; don't let that trigger another sync.
       db.removeListener(_onLocalChange);
+      var edited = const <Item>[];
       try {
-        await FileService.instance.dropLocal(await db.applyRemote(changes));
+        final stale = await db.applyRemote(changes);
+        await FileService.instance.dropLocal(stale);
+        edited = [for (final f in stale) if (!f.deleted) f];
       } finally {
         db.addListener(_onLocalChange);
       }
@@ -331,6 +334,7 @@ class SyncService extends ChangeNotifier {
       state = SyncState.ok;
       error = null;
       unawaited(handleArrivals(fresh));
+      unawaited(prefetch(edited)); // was available offline before the edit: keep it so
       await Reminders.reschedule();
       unawaited(FileService.instance.uploadPending());
     } on _AuthError {

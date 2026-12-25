@@ -91,6 +91,8 @@ PANEL_KINDS = ("event", "task", "note")  # what /api/items shows when no kind is
 MAX_FILE = 100 * 1024 * 1024
 MAX_CONVERT = 30 * 1024 * 1024
 CHUNK = 1024 * 1024
+EDIT_SETTLE = 2  # s without writes before an edited file is uploaded
+EDIT_POLL = 5  # s between checks of the opened files
 FILE_CRYPTO_OVERHEAD = 28
 FILE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CONVERT_EXTS = ("docx", "doc", "odt", "rtf")
@@ -1170,7 +1172,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise PanelError(404, "Файл удалён")
                     named = DATA_DIR / "opened-files" / file_id / title
                     named.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    if not named.is_symlink():
+                    if self.cloud is not None:
+                        self.cloud.track_file(file_id)
+                    if not named.is_symlink() and not named.exists():
                         named.symlink_to(path)
                     subprocess.Popen(["xdg-open", str(named)], start_new_session=True, env=gui_env(),
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1419,6 +1423,11 @@ class CloudSync(threading.Thread):
         self._incoming = {}  # file id -> {"notify": bool, "tries": int}, filled under self._incoming_lock
         self._incoming_lock = threading.Lock()
         self.wait_timeout = WAIT_DEFAULT
+        # file id -> [mtime_ns, size, sha256] of the content the cloud is known to have
+        self._known = json.loads(store.get_meta("file_state") or "{}")
+        for opened in (DATA_DIR / "opened-files").glob("*"):  # opened before edits were tracked
+            if (DATA_DIR / "files" / opened.name).is_file():
+                self.track_file(opened.name)
 
     def _post(self, path, body):
         import urllib.request
@@ -1482,6 +1491,93 @@ class CloudSync(threading.Thread):
         if failed:
             raise OSError("attachment upload pending: %d" % failed)
 
+    # --- files edited on this machine (opened from the Cloud window and saved) ---
+
+    @staticmethod
+    def _content_state(path):
+        """[mtime_ns, size, sha256], or None when the file is being written right now."""
+        before = path.stat()
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            while chunk := source.read(CHUNK):
+                digest.update(chunk)
+        after = path.stat()
+        if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+            return None
+        return [after.st_mtime_ns, after.st_size, digest.hexdigest()]
+
+    def track_file(self, file_id):
+        """Remember the current content as the starting point; later edits are compared to it."""
+        with self.store.lock:
+            if file_id not in self._known:
+                state = self._content_state(DATA_DIR / "files" / file_id)
+                if state:
+                    self._known[file_id] = state
+                    self.store.set_meta("file_state", json.dumps(self._known))
+
+    def forget_file(self, file_id):
+        with self.store.lock:
+            if self._known.pop(file_id, None):
+                self.store.set_meta("file_state", json.dumps(self._known))
+
+    def edited_files(self):
+        """Ids of tracked files whose content on disk was touched and has settled since."""
+        out = []
+        for file_id in list(self._known):
+            item = self.store.get(file_id)
+            if not item or item["deleted"]:
+                self.forget_file(file_id)
+                continue
+            path = DATA_DIR / "files" / file_id
+            named = DATA_DIR / "opened-files" / file_id / Path(item["title"]).name
+            try:
+                # Editors that save via a temporary file replace our symlink with a real file.
+                replaced = named.is_file() and not named.is_symlink()
+                st = (named if replaced else path).stat()
+                if time.time() - st.st_mtime < EDIT_SETTLE:
+                    continue
+                if replaced:
+                    os.replace(named, path)
+                    named.symlink_to(path)
+                if [st.st_mtime_ns, st.st_size] != self._known[file_id][:2]:
+                    out.append(file_id)
+            except OSError:
+                continue
+        return out
+
+    def _push_edited(self):
+        """Upload changed content first, then update the record: other devices drop their
+        cached copy when "sha" in the record changes, so the new bytes must already be there."""
+        for file_id in self.edited_files():
+            path = DATA_DIR / "files" / file_id
+            state = self._content_state(path)
+            if state is None:
+                continue
+            if state[2] != self._known[file_id][2]:
+                if state[1] > MAX_FILE - FILE_CRYPTO_OVERHEAD:
+                    print("edited file is too large for the cloud", file=sys.stderr, flush=True)
+                else:
+                    data = path.read_bytes()
+                    if hashlib.sha256(data).hexdigest() != state[2]:
+                        continue  # saved again meanwhile: next round
+                    with self._file_request(file_id, self.crypto.encrypt_bytes(data)):
+                        pass
+                    shutil.rmtree(DATA_DIR / "preview-cache" / file_id, ignore_errors=True)
+                    with self.store.lock:
+                        item = self.store.get(file_id)
+                        if not item or item["deleted"]:
+                            continue
+                        meta = dict(json.loads(item["meta"] or "{}"), size=state[1], sha=state[2])
+                        self.store.upsert(dict(item, meta=Store._meta(meta), device="laptop",
+                                               updated_at=max(now_ms(), item["updated_at"] + 1)), uploaded=1)
+            with self.store.lock:
+                self._known[file_id] = state
+                self.store.set_meta("file_state", json.dumps(self._known))
+
+    @staticmethod
+    def _sha(item):
+        return json.loads(item["meta"] or "{}").get("sha") if item else None
+
     def _to_wire(self, item):
         blob = self.crypto.encrypt({f: item.get(f) for f in BLOB_FIELDS})
         return {"id": item["id"], "kind": item["kind"], "updated_at": item["updated_at"],
@@ -1493,6 +1589,11 @@ class CloudSync(threading.Thread):
                     deleted=w.get("deleted", False), device=w.get("device") or "cloud")
 
     def _sync_once(self):
+        edit_error = None
+        try:
+            self._push_edited()
+        except OSError as exc:  # includes HTTP errors; the records below still sync
+            edit_error = exc
         dirty = self.store.dirty()
         wire = [self._to_wire(it) for it in dirty]
         seq = self.cfg["cloud"].get("seq", 0)
@@ -1508,9 +1609,15 @@ class CloudSync(threading.Thread):
         for w in pulled:
             item = Store.normalize(self._from_wire(w), "desktop")
             before = self.store.get(item["id"])
-            if self.store.upsert(item, dirty=False) and not before and self.store.visible(item) \
+            stored = self.store.upsert(item, dirty=False)
+            if stored and not before and self.store.visible(item) \
                     and item["kind"] == "file" and item["device"] not in ("laptop", "desktop"):
                 fresh.append(item["id"])
+            if stored and before and item["kind"] == "file" and self._sha(item) \
+                    and self._sha(item) != self._sha(before):
+                self.forget_file(item["id"])  # edited elsewhere: fetch the new content on demand
+                (DATA_DIR / "files" / item["id"]).unlink(missing_ok=True)
+                shutil.rmtree(DATA_DIR / "preview-cache" / item["id"], ignore_errors=True)
         if fresh:
             with self._incoming_lock:
                 for file_id in fresh:
@@ -1521,6 +1628,8 @@ class CloudSync(threading.Thread):
             self.cfg["cloud"]["seq"] = new_seq
             save_config(self.cfg)
         self._upload_files()
+        if edit_error:
+            raise edit_error
         return len(dirty), len(pulled)
 
     def sync_now(self):
@@ -1652,7 +1761,10 @@ class CloudSync(threading.Thread):
             if self.fail_delay:
                 self.stop_event.wait(self.fail_delay)  # backoff; not cut short by local writes
             else:
-                self.wake.wait(3 if retry else self.interval)
+                deadline = time.monotonic() + (3 if retry else self.interval)
+                while (left := deadline - time.monotonic()) > 0:
+                    if self.wake.wait(min(left, EDIT_POLL)) or self.edited_files():
+                        break
 
 
 def lan_addresses():

@@ -227,7 +227,8 @@ class CloudRoundTrip(unittest.TestCase):
         import base64
         from cloud_crypto import new_key
         cfg = {"cloud": {"url": "http://x", "token": "t", "key": base64.b64encode(new_key()).decode()}}
-        cs = plannerd.CloudSync(None, cfg)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(plannerd, "DATA_DIR", Path(tmp)):
+            cs = plannerd.CloudSync(plannerd.Store(Path(tmp) / "planner.db"), cfg)
         item = {"id": "i", "kind": "file", "title": "a.pdf", "body": "", "date": None, "start_time": None,
                 "end_time": None, "done": False, "color": None, "remind": None, "series": None,
                 "parent": "p1", "meta": '{"size":1}', "updated_at": 5, "deleted": False}

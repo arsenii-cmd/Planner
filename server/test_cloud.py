@@ -407,6 +407,94 @@ class Laptop(unittest.TestCase):
         self.assertEqual(self._raw_get("/api/files/%s/pdfinfo" % t["id"])[0], 400)
         self.assertEqual(self._raw_get("/api/files/nope/raw")[0], 404)
 
+    # --- files edited on the laptop ----------------------------------------------------
+
+    def _cloud_bytes(self, file_id):
+        c = http.client.HTTPConnection("127.0.0.1", self.cloud_port, timeout=20)
+        c.request("GET", "/api/files/" + file_id, headers={"Authorization": "Bearer " + TOKEN})
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        data = self.crypto.decrypt_bytes(r.read())
+        c.close()
+        return data
+
+    def _opened(self, name, data):
+        """Import, sync, open from the window -> (id, the path the editor gets)."""
+        f = self._import(name, data)
+        self.assertTrue(self.cloud._sync_now()["ok"])
+        with mock.patch.object(plannerd.subprocess, "Popen") as popen, \
+                mock.patch.object(plannerd, "gui_env", lambda: {}):
+            self.assertEqual(self.panel("POST", "/api/files/%s/open" % f["id"])[0], 200)
+        return f["id"], Path(popen.call_args[0][0][1])
+
+    def _age(self, path, by=10):
+        t = time.time() - by
+        os.utime(path, (t, t))
+
+    def test_edited_file_reaches_the_cloud(self):
+        fid, path = self._opened("заметка.md", b"one")
+        before = self.store.get(fid)
+        self.cloud._sync_now()
+        self.assertEqual(self.store.get(fid)["updated_at"], before["updated_at"])  # untouched: no push
+        path.write_bytes(b"two!")
+        self.cloud._sync_now()
+        self.assertEqual(self._cloud_bytes(fid), b"one")  # still being written
+        self._age(path)
+        self.assertTrue(self.cloud._sync_now()["ok"])
+        self.assertEqual(self._cloud_bytes(fid), b"two!")
+        item = self.store.get(fid)
+        meta = json.loads(item["meta"])
+        self.assertEqual((meta["size"], meta["sha"]), (4, plannerd.hashlib.sha256(b"two!").hexdigest()))
+        # another device gets the new record
+        st, d = http_json(self.cloud_port, "POST", "/api/sync", {"since": 0, "changes": []}, token=TOKEN)
+        wire = [w for w in d["changes"] if w["id"] == fid][0]
+        self.assertEqual(json.loads(self.crypto.decrypt(wire["blob"])["meta"])["sha"], meta["sha"])
+        self.assertEqual(self.cloud.edited_files(), [])
+
+    def test_editor_replacing_the_symlink(self):
+        fid, path = self._opened("a.txt", b"one")
+        tmp = path.with_name("tmp")
+        tmp.write_bytes(b"replaced")
+        self._age(tmp)
+        os.replace(tmp, path)
+        self.assertTrue(self.cloud._sync_now()["ok"])
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(path.read_bytes(), b"replaced")
+        self.assertEqual(self._cloud_bytes(fid), b"replaced")
+
+    def test_edit_survives_offline_and_restart(self):
+        fid, path = self._opened("a.txt", b"one")
+        path.write_bytes(b"offline")
+        self._age(path)
+        with mock.patch.object(self.cloud, "_file_request", side_effect=OSError("down")):
+            self.assertFalse(self.cloud._sync_now()["ok"])
+        again = plannerd.CloudSync(self.store, self.cfg)
+        self.assertTrue(again._sync_now()["ok"])
+        self.assertEqual(self._cloud_bytes(fid), b"offline")
+
+    def test_loop_notices_an_edit_without_a_nudge(self):
+        fid, path = self._opened("a.txt", b"one")
+        with mock.patch.object(plannerd, "EDIT_POLL", 0.2), mock.patch.object(plannerd, "EDIT_SETTLE", 0.3):
+            self.cloud.start()
+            time.sleep(0.5)
+            path.write_bytes(b"live")
+            self.assertTrue(self.until(lambda: self._cloud_bytes(fid) == b"live", 5))
+
+    def test_file_edited_elsewhere_is_fetched_again(self):
+        fid, path = self._opened("a.txt", b"one")
+        c = http.client.HTTPConnection("127.0.0.1", self.cloud_port, timeout=20)
+        c.request("PUT", "/api/files/" + fid, body=self.crypto.encrypt_bytes(b"theirs"),
+                  headers={"Authorization": "Bearer " + TOKEN})
+        self.assertEqual(c.getresponse().status, 200)
+        c.close()
+        time.sleep(0.01)
+        self.phone_push(id=fid, kind="file", title="a.txt", meta=json.dumps({"size": 6, "sha": "x"}))
+        self.assertTrue(self.cloud._sync_now()["ok"])
+        self.assertFalse((plannerd.DATA_DIR / "files" / fid).exists())
+        with mock.patch.object(plannerd, "download_dir", return_value=self.dir):
+            self.assertEqual(self.panel("POST", "/api/files/%s/save" % fid)[0], 200)
+        self.assertEqual((plannerd.DATA_DIR / "files" / fid).read_bytes(), b"theirs")
+
     def _fake_cloud(self, status):
         seen = []
 

@@ -101,4 +101,18 @@ void main() {
     expect((await db.purgeTrash()).single.id, boundary.id);
     expect(await db.purgeTrash(), isEmpty);
   });
+
+  test('a file edited on another device loses its cached copy, a renamed one keeps it', () async {
+    Item file(int at, String title, String? sha) => Item(id: 'edited', kind: ItemKind.file, title: title,
+        meta: {'size': 1, 'sha': ?sha}, updatedAt: at, device: 'laptop');
+    await db.applyRemote([file(1, 'a.md', null)]);
+    await db.setLocalPath('edited', '/cache/a.md');
+    expect(await db.applyRemote([file(2, 'b.md', null)]), isEmpty);
+    expect((await db.get('edited'))!.localPath, '/cache/a.md');
+    expect((await db.applyRemote([file(3, 'b.md', 'x')])).single.id, 'edited');
+    expect((await db.get('edited'))!.localPath, isNull);
+    await db.setLocalPath('edited', '/cache/b.md');
+    expect(await db.applyRemote([file(4, 'c.md', 'x')]), isEmpty);
+    expect((await db.get('edited'))!.localPath, '/cache/b.md');
+  });
 }

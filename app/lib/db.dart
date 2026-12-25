@@ -331,7 +331,8 @@ class LocalDb extends ChangeNotifier {
     return rows.map(Item.fromRow).toList();
   }
 
-  /// Apply changes from the laptop; a newer local edit is kept.
+  /// Apply changes from the laptop; a newer local edit is kept. Returns the files whose
+  /// cached content must go: deleted ones and ones edited on another device ("sha" changed).
   Future<List<Item>> applyRemote(List<Item> remote) async {
     if (remote.isEmpty) return [];
     final db = await _database;
@@ -343,7 +344,12 @@ class LocalDb extends ChangeNotifier {
         // File content state is local-only: keep our cached copy / upload flag.
         if (cur.isNotEmpty) {
           final old = Item.fromRow(cur.first);
-          r.localPath = old.localPath;
+          final sha = r.meta?['sha'];
+          if (r.kind == ItemKind.file && old.uploaded && sha != null && sha != old.meta?['sha']) {
+            if (old.localPath != null) removed.add(r);
+          } else {
+            r.localPath = old.localPath;
+          }
           r.uploaded = old.uploaded;
         }
         await txn.insert('items', r.toRow(dirty: false),

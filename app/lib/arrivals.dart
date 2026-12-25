@@ -41,15 +41,20 @@ Future<bool> onUnmetered() async {
   }
 }
 
-/// Prefetch (<= 20 MB, unmetered network only) and one notification for files that arrived.
+/// Prefetch and one notification for files that arrived.
 Future<void> handleArrivals(List<Item> fresh) async {
   final visible = [for (final f in fresh) if (await LocalDb.instance.getVisible(f.id) != null) f];
   if (visible.isEmpty) return;
   final names = [for (final f in visible) f.title];
   final parents = {for (final f in visible) f.parent ?? ''};
   unawaited(Reminders.notifyNewFiles(names, parents.length == 1 ? parents.first : ''));
-  if (!await onUnmetered()) return;
-  for (final f in visible) {
+  await prefetch(visible);
+}
+
+/// Downloads the content of [files] in advance (<= 20 MB each, unmetered network only).
+Future<void> prefetch(List<Item> files) async {
+  if (files.isEmpty || !await onUnmetered()) return;
+  for (final f in files) {
     if (f.fileSize > kPrefetchMax) continue;
     // The other device uploads right after adding the record: retry a few times on "not uploaded yet".
     for (final wait in const [0, 5, 15]) {
